@@ -8,5 +8,6 @@ export interface GpuNode {
   categoryId: number; // 0: System, 1: Apps, 2: User Data, 3: Media/Games
   flags: number;      // Bitmask -> 1: JUNK, 2: LOCKED, 4: DIRECTORY
   heat: number;       // 0.0 .. 1.0 thermal density
-  export const GPU_NODE_STRIDE = 32;
 }
+
+export const GPU_NODE_STRIDE = 32;
