@@ -16,8 +16,18 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 
+use crate::identity::{
+    identity_from_index, verify_path_available, verify_path_identity, IdentityVerdict,
+    TargetIdentity,
+};
 use crate::ipc_types::{APP_NAME, APP_VERSION};
 use crate::mft::{VolumeIndex, NODE_FLAG_JUNK, NTFS_ROOT_FRN};
+use crate::rule_overrides::{RuleOverride, ScopeFilter, MAX_SCOPE_PATHS};
+
+/// Maximum number of identity-rejection records kept in memory for one cleaning run.
+///
+/// The rule totals always carry the full count; only the per-item detail list is bounded.
+pub const MAX_RECORDED_IDENTITY_ISSUES: usize = 2_000;
 
 /// Embedded default TOML rule catalog so the binary runs deterministically even standalone.
 pub const DEFAULT_CLEANERS_TOML: &str = include_str!("../../rules/cleaners.toml");
@@ -66,6 +76,18 @@ pub struct CleanerRule {
     pub default_enabled: bool,
     #[serde(default)]
     pub targets: Vec<CleanerTarget>,
+    /// Optional include-only scope prefixes declared by the rule catalog.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Optional exception prefixes declared by the rule catalog.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub min_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub min_age_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +154,12 @@ pub struct RuleCleanSummary {
     pub skipped_locked: u64,
     pub failed: u64,
     pub blocked_safelist: u64,
+    /// Targets whose scanned volume and NTFS file identity still matched at operation time.
+    pub identity_verified: u64,
+    /// Targets rejected because their volume or file identity changed after the scan.
+    pub identity_mismatches: u64,
+    /// Targets skipped by this rule's include/exclude or size/age scope.
+    pub skipped_filtered: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -143,6 +171,9 @@ pub struct CleanReport {
     pub total_skipped_locked: u64,
     pub total_failed: u64,
     pub total_blocked_safelist: u64,
+    pub total_identity_verified: u64,
+    pub total_identity_mismatches: u64,
+    pub total_skipped_filtered: u64,
     pub elapsed_ms: u64,
     pub audit_log_path: String,
     pub rules: Vec<RuleCleanSummary>,
@@ -161,6 +192,9 @@ pub struct AuditHistoryEntry {
     pub skipped_locked: u64,
     pub failed: u64,
     pub blocked_safelist: u64,
+    pub identity_verified: u64,
+    pub identity_mismatches: u64,
+    pub skipped_filtered: u64,
     pub elapsed_ms: u64,
     pub issue_count: u64,
 }
@@ -384,6 +418,101 @@ pub fn load_cleaner_ruleset(custom_toml: Option<&str>) -> Result<CleanerRuleSet,
         .map_err(|err| format!("Failed to parse embedded cleaners.toml: {err}"))
 }
 
+/// One cleaner rule together with its effective, UI-editable scope.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanerRuleView {
+    pub rule_id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub default_enabled: bool,
+    pub enabled: bool,
+    pub overridden: bool,
+    pub targets: Vec<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub min_size_bytes: Option<u64>,
+    pub max_size_bytes: Option<u64>,
+    pub min_age_days: Option<u32>,
+}
+
+/// Lists every cleaner rule with the scope that would actually be applied.
+pub fn list_rule_views(
+    custom_rules_toml: Option<&str>,
+    audit_db_path: Option<&str>,
+) -> Result<Vec<CleanerRuleView>, String> {
+    let ruleset = load_cleaner_ruleset(custom_rules_toml)?;
+    let overrides = crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))
+        .unwrap_or_default();
+    Ok(ruleset
+        .cleaner
+        .iter()
+        .map(|rule| {
+            let rule_override = overrides.get(&rule.id.to_ascii_lowercase());
+            let scope = build_scope(rule, rule_override);
+            CleanerRuleView {
+                rule_id: rule.id.clone(),
+                name: rule.name.clone(),
+                category: rule.category.clone(),
+                description: rule.description.clone(),
+                default_enabled: rule.default_enabled,
+                enabled: rule_override
+                    .and_then(|entry| entry.enabled)
+                    .unwrap_or(rule.default_enabled),
+                overridden: rule_override.is_some(),
+                targets: rule
+                    .targets
+                    .iter()
+                    .map(|target| expand_env_vars(&target.path))
+                    .collect(),
+                include: scope.include,
+                exclude: scope.exclude,
+                min_size_bytes: scope.min_size_bytes,
+                max_size_bytes: scope.max_size_bytes,
+                min_age_days: scope.min_age_days,
+            }
+        })
+        .collect())
+}
+
+/// Merges catalog scope with the stored override (override wins when it sets a value).
+fn build_scope(rule: &CleanerRule, override_entry: Option<&RuleOverride>) -> ScopeFilter {
+    let include = match override_entry {
+        Some(entry) if !entry.include.is_empty() => entry.include.clone(),
+        _ => scope_paths(&rule.include),
+    };
+    let exclude = match override_entry {
+        Some(entry) if !entry.exclude.is_empty() => entry.exclude.clone(),
+        _ => scope_paths(&rule.exclude),
+    };
+    ScopeFilter {
+        include,
+        exclude,
+        min_size_bytes: override_entry
+            .and_then(|entry| entry.min_size_bytes)
+            .or(rule.min_size_bytes),
+        max_size_bytes: override_entry
+            .and_then(|entry| entry.max_size_bytes)
+            .or(rule.max_size_bytes),
+        min_age_days: override_entry
+            .and_then(|entry| entry.min_age_days)
+            .or(rule.min_age_days),
+    }
+}
+
+fn scope_paths(paths: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = paths
+        .iter()
+        .map(|path| canonicalize_win_path(&expand_env_vars(path)))
+        .filter(|path| !path.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized.truncate(MAX_SCOPE_PATHS);
+    normalized
+}
+
 /// Returns a lowercase set of currently running Windows process executable names (e.g., `"chrome.exe"`).
 #[must_use]
 pub fn running_process_names() -> HashSet<String> {
@@ -439,6 +568,8 @@ pub fn run_cleaner(
     let start_time = Instant::now();
     let ruleset = load_cleaner_ruleset(options.custom_rules_toml.as_deref())?;
     let active_procs = running_process_names();
+    let override_path = resolve_audit_db_path(options.audit_db_path.as_deref());
+    let scope_overrides = crate::rule_overrides::load_overrides_from(&override_path).unwrap_or_default();
 
     let selected_ids: HashSet<String> = options
         .rule_ids
@@ -448,6 +579,7 @@ pub fn run_cleaner(
         .collect();
 
     let mft_path_lookup = index.as_deref().map(MftPathLookup::new);
+    let scanned_index = index.is_some();
 
     let mut rule_summaries = Vec::new();
     let mut sample_items = Vec::new();
@@ -458,16 +590,23 @@ pub fn run_cleaner(
     let mut total_skipped_locked: u64 = 0;
     let mut total_failed: u64 = 0;
     let mut total_blocked_safelist: u64 = 0;
+    let mut total_identity_verified: u64 = 0;
+    let mut total_identity_mismatches: u64 = 0;
+    let mut total_skipped_filtered: u64 = 0;
 
     for rule in &ruleset.cleaner {
+        let rule_override = scope_overrides.get(&rule.id.to_ascii_lowercase());
         let enabled = if selected_ids.is_empty() {
-            rule.default_enabled
+            rule_override
+                .and_then(|entry| entry.enabled)
+                .unwrap_or(rule.default_enabled)
         } else {
             selected_ids.contains(&rule.id.to_ascii_lowercase())
         };
         if !enabled {
             continue;
         }
+        let scope = build_scope(rule, rule_override);
 
         let mut summary = RuleCleanSummary {
             rule_id: rule.id.clone(),
@@ -479,6 +618,9 @@ pub fn run_cleaner(
             skipped_locked: 0,
             failed: 0,
             blocked_safelist: 0,
+            identity_verified: 0,
+            identity_mismatches: 0,
+            skipped_filtered: 0,
         };
 
         for target in &rule.targets {
@@ -509,14 +651,27 @@ pub fn run_cleaner(
             }
 
             if target.action.eq_ignore_ascii_case("vacuum") {
+                let vacuum_canon = canonicalize_win_path(&expanded);
+                let mut vacuum_identity: Option<TargetIdentity> = None;
+                if let (Some(idx_mut), Some(path_lookup)) =
+                    (index.as_deref_mut(), mft_path_lookup.as_ref())
+                {
+                    if let Some(node_idx) = path_lookup.find_node(idx_mut, &vacuum_canon) {
+                        vacuum_identity = identity_from_index(idx_mut, node_idx);
+                    }
+                }
                 evaluate_vacuum_target(
                     rule,
                     target,
                     &target_path,
                     &active_procs,
                     options.execute,
-                    &mut summary,
-                    &mut CleanItemLists {
+                    IdentitySnapshot {
+                        expected: vacuum_identity,
+                        scanned: scanned_index,
+                    },
+                    &mut RuleAccounting {
+                        summary: &mut summary,
                         sample_items: &mut sample_items,
                         issue_items: &mut issue_items,
                     },
@@ -544,17 +699,88 @@ pub fn run_cleaner(
                 }
 
                 let canon = canonicalize_win_path(&file_str);
+                let metadata = std::fs::metadata(&file_path).ok();
+                let candidate_size = metadata.as_ref().map(|entry| entry.len()).unwrap_or(0);
+                if scope.is_excluded(&canon)
+                    || !scope.is_included(&canon)
+                    || !scope.size_allowed(candidate_size)
+                    || !scope.age_allowed(metadata.as_ref().and_then(|entry| entry.modified().ok()))
+                {
+                    summary.skipped_filtered += 1;
+                    if sample_items.len() < 120 {
+                        sample_items.push(CleanCandidateItem {
+                            rule_id: rule.id.clone(),
+                            rule_name: rule.name.clone(),
+                            path: file_str.clone(),
+                            size_bytes: candidate_size,
+                            action: target.action.clone(),
+                            status: String::from("FILTERED_BY_SCOPE"),
+                        });
+                    }
+                    continue;
+                }
+
+                let mut scan_identity: Option<TargetIdentity> = None;
                 if let (Some(idx_mut), Some(path_lookup)) =
                     (index.as_deref_mut(), mft_path_lookup.as_ref())
                 {
                     if let Some(node_idx) = path_lookup.find_node(idx_mut, &canon) {
+                        scan_identity = identity_from_index(idx_mut, node_idx);
                         if let Some(node) = idx_mut.nodes.get_mut(node_idx) {
                             node.flags |= NODE_FLAG_JUNK;
                         }
                     }
                 }
 
-                let file_size = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+                let file_size = candidate_size;
+
+                // Pre-operation target identity verification: the path alone never authorizes a deletion.
+                let identity_verdict = match scan_identity {
+                    Some(expected) => verify_path_identity(&file_path, expected),
+                    None if scanned_index => {
+                        record_identity_rejection(
+                            rule,
+                            &file_str,
+                            file_size,
+                            "delete",
+                            String::from(
+                                "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
+                            ),
+                            &mut summary,
+                            &mut issue_items,
+                        );
+                        continue;
+                    }
+                    None => verify_path_available(&file_path),
+                };
+                match identity_verdict {
+                    IdentityVerdict::Verified => summary.identity_verified += 1,
+                    IdentityVerdict::Changed { expected, observed } => {
+                        record_identity_rejection(
+                            rule,
+                            &file_str,
+                            file_size,
+                            "delete",
+                            format!("SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"),
+                            &mut summary,
+                            &mut issue_items,
+                        );
+                        continue;
+                    }
+                    IdentityVerdict::Unavailable(reason) => {
+                        record_identity_rejection(
+                            rule,
+                            &file_str,
+                            file_size,
+                            "delete",
+                            format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
+                            &mut summary,
+                            &mut issue_items,
+                        );
+                        continue;
+                    }
+                }
+
                 summary.matched_files += 1;
                 summary.bytes_targeted = summary.bytes_targeted.saturating_add(file_size);
 
@@ -618,11 +844,14 @@ pub fn run_cleaner(
         total_skipped_locked += summary.skipped_locked;
         total_failed += summary.failed;
         total_blocked_safelist += summary.blocked_safelist;
+        total_identity_verified += summary.identity_verified;
+        total_identity_mismatches += summary.identity_mismatches;
+        total_skipped_filtered += summary.skipped_filtered;
         rule_summaries.push(summary);
     }
 
     let elapsed_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let audit_path = resolve_audit_db_path(options.audit_db_path.as_deref());
+    let audit_path = override_path;
 
     let mut report = CleanReport {
         dry_run: !options.execute,
@@ -632,6 +861,9 @@ pub fn run_cleaner(
         total_skipped_locked,
         total_failed,
         total_blocked_safelist,
+        total_identity_verified,
+        total_identity_mismatches,
+        total_skipped_filtered,
         elapsed_ms,
         audit_log_path: audit_path.to_string_lossy().into_owned(),
         rules: rule_summaries,
@@ -646,14 +878,52 @@ pub fn run_cleaner(
     Ok(report)
 }
 
+/// Records one identity-rejected target as an explicit skip entry and bumps the rule counter.
+fn record_identity_rejection(
+    rule: &CleanerRule,
+    path: &str,
+    size_bytes: u64,
+    action: &str,
+    status: String,
+    summary: &mut RuleCleanSummary,
+    issue_items: &mut Vec<CleanCandidateItem>,
+) {
+    summary.identity_mismatches += 1;
+    if issue_items.len() >= MAX_RECORDED_IDENTITY_ISSUES {
+        return;
+    }
+    issue_items.push(CleanCandidateItem {
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        path: path.to_string(),
+        size_bytes,
+        action: action.to_string(),
+        status,
+    });
+}
+
+/// Scan-time identity snapshot used by the pre-operation target guards.
+#[derive(Clone, Copy, Debug, Default)]
+struct IdentitySnapshot {
+    expected: Option<TargetIdentity>,
+    scanned: bool,
+}
+
+/// Mutable per-rule accounting shared by the delete and vacuum paths.
+struct RuleAccounting<'a> {
+    summary: &'a mut RuleCleanSummary,
+    sample_items: &'a mut Vec<CleanCandidateItem>,
+    issue_items: &'a mut Vec<CleanCandidateItem>,
+}
+
 fn evaluate_vacuum_target(
     rule: &CleanerRule,
     target: &CleanerTarget,
     db_path: &Path,
     active_procs: &HashSet<String>,
     execute: bool,
-    summary: &mut RuleCleanSummary,
-    items: &mut CleanItemLists<'_>,
+    identity: IdentitySnapshot,
+    accounting: &mut RuleAccounting<'_>,
 ) {
     let path_str = db_path.to_string_lossy().into_owned();
     if is_safelisted_path(&path_str) || !db_path.is_file() {
@@ -662,7 +932,7 @@ fn evaluate_vacuum_target(
 
     if let Some(ref proc_name) = target.process_guard {
         if active_procs.contains(&proc_name.to_ascii_lowercase()) {
-            summary.skipped_locked += 1;
+            accounting.summary.skipped_locked += 1;
             let item = CleanCandidateItem {
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
@@ -671,16 +941,63 @@ fn evaluate_vacuum_target(
                 action: String::from("vacuum"),
                 status: format!("SKIPPED_ACTIVE_PROCESS ({proc_name})"),
             };
-            items.issue_items.push(item.clone());
-            if items.sample_items.len() < 120 {
-                items.sample_items.push(item);
+            accounting.issue_items.push(item.clone());
+            if accounting.sample_items.len() < 120 {
+                accounting.sample_items.push(item);
             }
             return;
         }
     }
 
+    // Pre-operation target identity verification applies to in-place database compaction too.
+    let rejection = match identity.expected {
+        Some(expected) => match verify_path_identity(db_path, expected) {
+            IdentityVerdict::Verified => {
+                accounting.summary.identity_verified += 1;
+                None
+            }
+            IdentityVerdict::Changed { expected, observed } => Some(format!(
+                "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"
+            )),
+            IdentityVerdict::Unavailable(reason) => {
+                Some(format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"))
+            }
+        },
+        None if identity.scanned => Some(String::from(
+            "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
+        )),
+        None => match verify_path_available(db_path) {
+            IdentityVerdict::Verified => {
+                accounting.summary.identity_verified += 1;
+                None
+            }
+            IdentityVerdict::Unavailable(reason) => {
+                Some(format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"))
+            }
+            IdentityVerdict::Changed { expected, observed } => Some(format!(
+                "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"
+            )),
+        },
+    };
+    if let Some(status) = rejection {
+        accounting.summary.identity_mismatches += 1;
+        let item = CleanCandidateItem {
+            rule_id: rule.id.clone(),
+            rule_name: rule.name.clone(),
+            path: path_str,
+            size_bytes: std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0),
+            action: String::from("vacuum"),
+            status,
+        };
+        accounting.issue_items.push(item.clone());
+        if accounting.sample_items.len() < 120 {
+            accounting.sample_items.push(item);
+        }
+        return;
+    }
+
     let before_size = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
-    summary.matched_files += 1;
+    accounting.summary.matched_files += 1;
 
     let status = if !execute {
         String::from("DRY_RUN_VACUUM_READY")
@@ -691,12 +1008,14 @@ fn evaluate_vacuum_target(
                     .map(|m| m.len())
                     .unwrap_or(before_size);
                 let saved = before_size.saturating_sub(after_size);
-                summary.bytes_targeted = summary.bytes_targeted.saturating_add(saved);
-                summary.bytes_freed = summary.bytes_freed.saturating_add(saved);
+                accounting.summary.bytes_targeted =
+                    accounting.summary.bytes_targeted.saturating_add(saved);
+                accounting.summary.bytes_freed =
+                    accounting.summary.bytes_freed.saturating_add(saved);
                 String::from("VACUUMED")
             }
             Err(err) => {
-                summary.skipped_locked += 1;
+                accounting.summary.skipped_locked += 1;
                 format!("SKIPPED_SQLITE_LOCKED (database or application is in use: {err})")
             }
         }
@@ -711,10 +1030,10 @@ fn evaluate_vacuum_target(
         status,
     };
     if item.status.starts_with("SKIPPED_SQLITE_LOCKED") {
-        items.issue_items.push(item.clone());
+        accounting.issue_items.push(item.clone());
     }
-    if items.sample_items.len() < 120 {
-        items.sample_items.push(item);
+    if accounting.sample_items.len() < 120 {
+        accounting.sample_items.push(item);
     }
 }
 
@@ -784,11 +1103,6 @@ enum DeleteOutcome {
     Failed(String),
 }
 
-struct CleanItemLists<'a> {
-    sample_items: &'a mut Vec<CleanCandidateItem>,
-    issue_items: &'a mut Vec<CleanCandidateItem>,
-}
-
 fn delete_file_win32(path: &Path, schedule_on_reboot: bool) -> DeleteOutcome {
     let wide: Vec<u16> = path
         .as_os_str()
@@ -833,7 +1147,7 @@ fn remove_empty_dir_win32(path: &Path) -> bool {
     unsafe { RemoveDirectoryW(PCWSTR::from_raw(wide.as_ptr())) }.is_ok()
 }
 
-fn resolve_audit_db_path(custom: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_audit_db_path(custom: Option<&str>) -> PathBuf {
     if let Some(p) = custom {
         return PathBuf::from(p);
     }
@@ -843,6 +1157,28 @@ fn resolve_audit_db_path(custom: Option<&str>) -> PathBuf {
         return dir.join("audit_history.sqlite");
     }
     std::env::temp_dir().join("coreclean_audit_history.sqlite")
+}
+
+/// Adds a missing audit-log column to databases created by earlier builds.
+fn ensure_audit_column(conn: &Connection, column: &str, definition: &str) -> Result<(), String> {
+    let columns = {
+        let mut statement = conn
+            .prepare("PRAGMA table_info(clean_audit_log)")
+            .map_err(|err| format!("Failed to inspect SQLite audit schema: {err}"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|err| format!("Failed to inspect SQLite audit columns: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Failed to read SQLite audit columns: {err}"))?;
+        names
+    };
+    if columns.iter().any(|existing| existing == column) {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE clean_audit_log ADD COLUMN {column} {definition};"
+    ))
+    .map_err(|err| format!("Failed to upgrade SQLite audit schema with '{column}': {err}"))
 }
 
 fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> {
@@ -870,23 +1206,13 @@ fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> 
     )
     .map_err(|err| format!("Failed to initialize audit schema: {err}"))?;
 
-    let has_failed_column = {
-        let mut statement = conn
-            .prepare("PRAGMA table_info(clean_audit_log)")
-            .map_err(|err| format!("Failed to inspect SQLite audit schema: {err}"))?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|err| format!("Failed to inspect SQLite audit columns: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("Failed to read SQLite audit columns: {err}"))?;
-        columns.iter().any(|column| column == "failed_items")
-    };
-    if !has_failed_column {
-        conn.execute_batch(
-            "ALTER TABLE clean_audit_log
-             ADD COLUMN failed_items INTEGER NOT NULL DEFAULT 0;",
-        )
-        .map_err(|err| format!("Failed to upgrade SQLite audit schema: {err}"))?;
+    for (column, definition) in [
+        ("failed_items", "INTEGER NOT NULL DEFAULT 0"),
+        ("identity_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("identity_mismatches", "INTEGER NOT NULL DEFAULT 0"),
+        ("skipped_filtered", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        ensure_audit_column(&conn, column, definition)?;
     }
 
     conn.execute_batch(
@@ -915,8 +1241,9 @@ fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> 
             "INSERT INTO clean_audit_log (
             timestamp_unix, app_version, dry_run, matched_files,
             bytes_targeted, bytes_freed, skipped_locked, failed_items,
-            blocked_safelist, elapsed_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            blocked_safelist, identity_verified, identity_mismatches,
+            skipped_filtered, elapsed_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 now_unix,
                 APP_VERSION,
@@ -927,6 +1254,9 @@ fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> 
                 i64::try_from(report.total_skipped_locked).unwrap_or(i64::MAX),
                 i64::try_from(report.total_failed).unwrap_or(i64::MAX),
                 i64::try_from(report.total_blocked_safelist).unwrap_or(i64::MAX),
+                i64::try_from(report.total_identity_verified).unwrap_or(i64::MAX),
+                i64::try_from(report.total_identity_mismatches).unwrap_or(i64::MAX),
+                i64::try_from(report.total_skipped_filtered).unwrap_or(i64::MAX),
                 i64::try_from(report.elapsed_ms).unwrap_or(i64::MAX),
             ],
         )
@@ -984,16 +1314,24 @@ fn read_audit_history_from(db_path: &Path) -> Result<Vec<AuditHistoryEntry>, Str
     if !has_table {
         return Ok(Vec::new());
     }
-    let has_failed_column: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM pragma_table_info('clean_audit_log')
-                WHERE name = 'failed_items'
-            )",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|err| format!("Failed to inspect SQLite audit history schema: {err}"))?;
+    let audit_columns = {
+        let mut statement = conn
+            .prepare("PRAGMA table_info(clean_audit_log)")
+            .map_err(|err| format!("Failed to inspect SQLite audit history schema: {err}"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|err| format!("Failed to inspect SQLite audit history columns: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("Failed to read SQLite audit history columns: {err}"))?;
+        names
+    };
+    let audit_column = |name: &'static str| -> &'static str {
+        if audit_columns.iter().any(|column| column == name) {
+            name
+        } else {
+            "0"
+        }
+    };
     let has_items_table: bool = conn
         .query_row(
             "SELECT EXISTS(
@@ -1004,11 +1342,10 @@ fn read_audit_history_from(db_path: &Path) -> Result<Vec<AuditHistoryEntry>, Str
             |row| row.get(0),
         )
         .map_err(|err| format!("Failed to inspect SQLite audit item history: {err}"))?;
-    let failed_column = if has_failed_column {
-        "failed_items"
-    } else {
-        "0"
-    };
+    let failed_column = audit_column("failed_items");
+    let identity_verified_column = audit_column("identity_verified");
+    let identity_mismatches_column = audit_column("identity_mismatches");
+    let skipped_filtered_column = audit_column("skipped_filtered");
     let issue_count_column = if has_items_table {
         "(SELECT COUNT(*) FROM clean_audit_items WHERE audit_id = clean_audit_log.id)"
     } else {
@@ -1016,8 +1353,9 @@ fn read_audit_history_from(db_path: &Path) -> Result<Vec<AuditHistoryEntry>, Str
     };
     let query = format!(
         "SELECT id, timestamp_unix, dry_run, matched_files, bytes_targeted,
-                bytes_freed, skipped_locked, {failed_column}, blocked_safelist, elapsed_ms,
-                {issue_count_column}
+                bytes_freed, skipped_locked, {failed_column}, blocked_safelist,
+                {identity_verified_column}, {identity_mismatches_column},
+                {skipped_filtered_column}, elapsed_ms, {issue_count_column}
          FROM clean_audit_log ORDER BY id DESC LIMIT 50"
     );
     let mut statement = conn
@@ -1035,8 +1373,11 @@ fn read_audit_history_from(db_path: &Path) -> Result<Vec<AuditHistoryEntry>, Str
                 skipped_locked: row.get::<_, i64>(6)?.max(0) as u64,
                 failed: row.get::<_, i64>(7)?.max(0) as u64,
                 blocked_safelist: row.get::<_, i64>(8)?.max(0) as u64,
-                elapsed_ms: row.get::<_, i64>(9)?.max(0) as u64,
-                issue_count: row.get::<_, i64>(10)?.max(0) as u64,
+                identity_verified: row.get::<_, i64>(9)?.max(0) as u64,
+                identity_mismatches: row.get::<_, i64>(10)?.max(0) as u64,
+                skipped_filtered: row.get::<_, i64>(11)?.max(0) as u64,
+                elapsed_ms: row.get::<_, i64>(12)?.max(0) as u64,
+                issue_count: row.get::<_, i64>(13)?.max(0) as u64,
             })
         })
         .map_err(|err| format!("Failed to query SQLite audit history: {err}"))?;
@@ -1046,10 +1387,16 @@ fn read_audit_history_from(db_path: &Path) -> Result<Vec<AuditHistoryEntry>, Str
 
 /// Reads the individual locked, process-guarded, and failed items for one audit entry.
 pub fn read_audit_issue_items(audit_id: i64) -> Result<Vec<AuditIssueEntry>, String> {
+    read_audit_issue_items_from(&resolve_audit_db_path(None), audit_id)
+}
+
+fn read_audit_issue_items_from(
+    db_path: &Path,
+    audit_id: i64,
+) -> Result<Vec<AuditIssueEntry>, String> {
     if audit_id <= 0 {
         return Err(String::from("Audit entry ID must be positive."));
     }
-    let db_path = resolve_audit_db_path(None);
     if !db_path.exists() {
         return Ok(Vec::new());
     }
@@ -1064,7 +1411,7 @@ pub fn read_audit_issue_items(audit_id: i64) -> Result<Vec<AuditIssueEntry>, Str
             [],
             |row| row.get(0),
         )
-        .map_err(|err| format!("Failed to inspect SQLite audit items: {err}"))?;
+        .map_err(|err| format!("Failed to inspect SQLite audit item table: {err}"))?;
     if !has_table {
         return Ok(Vec::new());
     }
@@ -1118,12 +1465,15 @@ mod tests {
         };
         let index = VolumeIndex {
             volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
             nodes,
             name_arena: b"Gamesreport.txt".to_vec(),
             total_files: 1,
             total_dirs: 1,
             total_bytes: 0,
             elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
         };
         let lookup = MftPathLookup::new(&index);
 
@@ -1148,6 +1498,59 @@ mod tests {
         assert!(!is_safelisted_path(
             r"C:\Users\Emre\AppData\Local\Temp\a.log"
         ));
+    }
+
+    #[test]
+    fn rule_scope_excludes_paths_and_size_limits_before_deleting_anything() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let sandbox = std::env::temp_dir().join(format!("coreclean_unit_scope_{ts}"));
+        let keep_dir = sandbox.join("keep");
+        std::fs::create_dir_all(&keep_dir).expect("create scope sandbox");
+        std::fs::write(sandbox.join("big.tmp"), vec![7u8; 2048]).expect("write big candidate");
+        std::fs::write(sandbox.join("tiny.tmp"), vec![7u8; 16]).expect("write small candidate");
+        std::fs::write(keep_dir.join("kept.tmp"), vec![7u8; 2048]).expect("write excluded file");
+
+        let sandbox_toml = sandbox.to_string_lossy().replace('\\', "/");
+        let rules_toml = format!(
+            "[[cleaner]]\nid = \"sandbox_temp\"\nname = \"Sandbox Temporary Files\"\ncategory = \"System\"\ndescription = \"Scope test rule\"\ndefault_enabled = true\ntargets = [{{ path = \"{sandbox_toml}\", recursive = true, delete_empty_dirs = false }}]\n"
+        );
+        // Keep the SQLite database outside the scanned sandbox so it is not a candidate itself.
+        let audit_db = std::env::temp_dir().join(format!("coreclean_unit_scope_db_{ts}.sqlite"));
+        crate::rule_overrides::save_override_to(
+            &audit_db,
+            &RuleOverride {
+                rule_id: String::from("sandbox_temp"),
+                enabled: Some(true),
+                include: Vec::new(),
+                exclude: vec![keep_dir.to_string_lossy().into_owned()],
+                min_size_bytes: Some(1024),
+                max_size_bytes: None,
+                min_age_days: None,
+            },
+        )
+        .expect("scope override is stored");
+
+        let options = CleanOptions {
+            execute: false,
+            rule_ids: vec![String::from("sandbox_temp")],
+            schedule_locked_on_reboot: false,
+            custom_rules_toml: Some(rules_toml),
+            audit_db_path: Some(audit_db.to_string_lossy().into_owned()),
+        };
+        let report = run_cleaner(None, &options).expect("scoped dry run succeeds");
+        assert_eq!(report.rules.len(), 1);
+        assert_eq!(report.rules[0].matched_files, 1, "only big.tmp passes the scope");
+        assert_eq!(report.rules[0].skipped_filtered, 2);
+        assert_eq!(report.total_skipped_filtered, 2);
+        assert!(report.dry_run, "scope filtering never deletes without execute");
+        assert!(sandbox.join("big.tmp").exists());
+        assert!(keep_dir.join("kept.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let _ = std::fs::remove_file(&audit_db);
     }
 
     #[test]
@@ -1192,6 +1595,9 @@ mod tests {
             total_skipped_locked: 1,
             total_failed: 0,
             total_blocked_safelist: 0,
+            total_identity_verified: 2,
+            total_identity_mismatches: 3,
+            total_skipped_filtered: 5,
             elapsed_ms: 4,
             audit_log_path: audit_db.to_string_lossy().into_owned(),
             rules: Vec::new(),
@@ -1212,6 +1618,9 @@ mod tests {
         assert_eq!(history[0].skipped_locked, 1);
         assert_eq!(history[0].failed, 0);
         assert_eq!(history[0].issue_count, 1);
+        assert_eq!(history[0].identity_verified, 2);
+        assert_eq!(history[0].identity_mismatches, 3);
+        assert_eq!(history[0].skipped_filtered, 5);
         let conn = Connection::open(&audit_db).expect("reopen audit database");
         let recorded_issue: (String, String) = conn
             .query_row(
@@ -1288,6 +1697,150 @@ targets = [
         assert!(!f1.exists());
         assert!(f2.exists());
         assert!(audit_db.exists());
+        assert_eq!(exec_rep.total_identity_verified, 1);
+        assert_eq!(exec_rep.total_identity_mismatches, 0);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    fn identity_sandbox(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(1);
+        let sandbox = std::env::temp_dir().join(format!("coreclean_identity_{tag}_{stamp}"));
+        let cache_dir = sandbox.join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("create identity sandbox cache dir");
+        (sandbox, cache_dir)
+    }
+
+    fn identity_rules_toml(target: &Path) -> String {
+        format!(
+            r#"
+[[cleaner]]
+id = "sandbox_identity"
+name = "Sandbox Identity Target"
+category = "System"
+description = "Identity verification test rule"
+default_enabled = true
+targets = [
+  {{ path = "{}", glob = "*.bin", recursive = true, delete_empty_dirs = false }}
+]
+"#,
+            target.to_string_lossy().replace('\\', "\\\\")
+        )
+    }
+
+    fn single_file_index(volume_root: &Path, file_name: &str, sequence: u16) -> VolumeIndex {
+        let mut nodes = vec![FileNode::default(); 7];
+        nodes[5] = FileNode {
+            parent_frn: 5,
+            flags: NODE_FLAG_IN_USE | NODE_FLAG_DIR,
+            ..FileNode::default()
+        };
+        nodes[6] = FileNode {
+            parent_frn: 5,
+            flags: NODE_FLAG_IN_USE,
+            name_offset: 0,
+            name_len: file_name.len() as u16,
+            sequence,
+            ..FileNode::default()
+        };
+        let root = format!("{}\\", volume_root.display());
+        VolumeIndex {
+            volume_root: root,
+            volume_serial: crate::identity::volume_serial_for_root(r"C:\")
+                .expect("read system volume serial"),
+            nodes,
+            name_arena: file_name.as_bytes().to_vec(),
+            total_files: 1,
+            total_dirs: 1,
+            total_bytes: 1024,
+            elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
+        }
+    }
+
+    #[test]
+    fn identity_guard_refuses_targets_whose_file_identity_changed_after_the_scan() {
+        let (sandbox, cache_dir) = identity_sandbox("changed");
+        let target = cache_dir.join("stale.bin");
+        std::fs::write(&target, vec![0x5Au8; 1024]).expect("write identity target");
+        let audit_db = sandbox.join("audit.sqlite");
+
+        // The scan snapshot claims a different NTFS sequence counter for this path.
+        let mut index = single_file_index(&cache_dir, "stale.bin", 0x00FF);
+        index.volume_serial = crate::identity::capture_path_identity(&target)
+            .expect("capture live identity")
+            .volume_serial;
+
+        let report = run_cleaner(
+            Some(&mut index),
+            &CleanOptions {
+                execute: true,
+                custom_rules_toml: Some(identity_rules_toml(&cache_dir)),
+                audit_db_path: Some(audit_db.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("identity-guarded cleanup succeeds");
+
+        assert!(
+            target.exists(),
+            "identity mismatch must never delete the file"
+        );
+        assert_eq!(report.total_bytes_freed, 0);
+        assert_eq!(report.total_matched_files, 0);
+        assert_eq!(report.total_identity_verified, 0);
+        assert_eq!(report.total_identity_mismatches, 1);
+        assert_eq!(report.rules.len(), 1);
+        assert_eq!(report.rules[0].identity_mismatches, 1);
+        assert!(report
+            .issue_items
+            .iter()
+            .any(|item| item.status.starts_with("SKIPPED_IDENTITY_CHANGED")));
+        assert!(report.issue_items[0].status.contains("scan volume"));
+
+        let history = read_audit_history_from(&audit_db).expect("read identity audit history");
+        assert_eq!(history[0].identity_mismatches, 1);
+        let stored = read_audit_issue_items_from(&audit_db, history[0].id)
+            .expect("read identity audit items");
+        assert!(stored[0].status.starts_with("SKIPPED_IDENTITY_CHANGED"));
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn identity_guard_refuses_paths_that_were_never_part_of_the_mft_scan() {
+        let (sandbox, cache_dir) = identity_sandbox("unscanned");
+        let target = cache_dir.join("stale.bin");
+        std::fs::write(&target, vec![0x11u8; 512]).expect("write unscanned target");
+
+        // The index knows a different file only, so this path was created after the scan.
+        let mut index = single_file_index(&cache_dir, "other.bin", 1);
+        index.volume_serial = crate::identity::capture_path_identity(&target)
+            .expect("capture live identity")
+            .volume_serial;
+
+        let report = run_cleaner(
+            Some(&mut index),
+            &CleanOptions {
+                execute: true,
+                custom_rules_toml: Some(identity_rules_toml(&cache_dir)),
+                audit_db_path: Some(sandbox.join("audit.sqlite").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("unscanned-target cleanup succeeds");
+
+        assert!(target.exists(), "unscanned targets must never be deleted");
+        assert_eq!(report.total_bytes_freed, 0);
+        assert_eq!(report.total_identity_mismatches, 1);
+        assert!(report
+            .issue_items
+            .iter()
+            .any(|item| item.status.starts_with("SKIPPED_UNSCANNED_TARGET")));
 
         let _ = std::fs::remove_dir_all(&sandbox);
     }

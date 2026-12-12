@@ -3,6 +3,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::ExitCode;
 
 use crate::cleaner::{self, CleanOptions};
+use crate::duplicates;
 use crate::ipc_types::{APP_NAME, APP_TITLE, APP_VERSION};
 use crate::mft;
 
@@ -13,6 +14,11 @@ pub enum CliAction {
     PrintVersion,
     RunHealthServer { port: u16 },
     ScanVolume { volume: String },
+    FindDuplicates {
+        volume: String,
+        min_size_mb: u64,
+        hash: bool,
+    },
     CleanDryRun { rules_file: Option<String> },
     CleanExecute { rules_file: Option<String> },
 }
@@ -74,6 +80,41 @@ where
                 volume: vol_arg.as_ref().to_owned(),
             })
         }
+        "--duplicates" => {
+            let Some(vol_arg) = iter.next() else {
+                return Err(String::from(
+                    "Missing volume argument after --duplicates (e.g., --duplicates C: 1 --hash).",
+                ));
+            };
+            let volume = vol_arg.as_ref().to_owned();
+            let mut min_size_mb = 1u64;
+            let mut hash = false;
+            let mut min_size_seen = false;
+            for arg in iter {
+                let arg = arg.as_ref();
+                if arg == "--hash" {
+                    hash = true;
+                    continue;
+                }
+                if min_size_seen {
+                    return Err(format!("Unexpected argument '{arg}' after --duplicates."));
+                }
+                min_size_mb = arg.parse::<u64>().map_err(|_| {
+                    format!("Invalid duplicate minimum size '{arg}': expected whole megabytes.")
+                })?;
+                min_size_seen = true;
+            }
+            if min_size_mb == 0 || min_size_mb > 4096 {
+                return Err(String::from(
+                    "Duplicate minimum size must be between 1 and 4096 MB.",
+                ));
+            }
+            Ok(CliAction::FindDuplicates {
+                volume,
+                min_size_mb,
+                hash,
+            })
+        }
         "--clean-dry-run" => {
             let rules_file = iter.next().map(|s| s.as_ref().to_owned());
             if let Some(extra) = iter.next() {
@@ -131,6 +172,17 @@ pub fn handle_cli_args() -> Option<ExitCode> {
                 );
                 println!("  Elapsed Time       : {} ms", summary.elapsed_ms);
                 println!(
+                    "  USN Baseline       : {}",
+                    if index.journal_id == 0 {
+                        String::from("unavailable (incremental updates require a full rescan)")
+                    } else {
+                        format!(
+                            "journal 0x{:016X} @ USN {}",
+                            index.journal_id, index.journal_next_usn
+                        )
+                    }
+                );
+                println!(
                     "  Top {} Largest Directories:",
                     summary.top_directories.len()
                 );
@@ -146,6 +198,71 @@ pub fn handle_cli_args() -> Option<ExitCode> {
             }
             Err(err) => {
                 eprintln!("CoreClean MFT scan error: {err}");
+                Some(ExitCode::FAILURE)
+            }
+        },
+        Ok(CliAction::FindDuplicates {
+            volume,
+            min_size_mb,
+            hash,
+        }) => match mft::scan_ntfs_volume(&volume) {
+            Ok(index) => {
+                let min_size_bytes = min_size_mb.saturating_mul(1024 * 1024);
+                println!(
+                    "{APP_TITLE} — Duplicate Candidate Analysis for {}",
+                    index.volume_root
+                );
+                let candidates = duplicates::scan_candidates(&index, min_size_bytes);
+                println!(
+                    "  Minimum Size       : {}",
+                    format_bytes_human(min_size_bytes)
+                );
+                println!("  Files Considered   : {}", candidates.files_considered);
+                println!("  Candidate Files    : {}", candidates.candidate_files);
+                println!("  Candidate Groups   : {}", candidates.candidate_groups);
+                println!(
+                    "  Candidate Bytes    : {}",
+                    format_bytes_human(candidates.candidate_bytes)
+                );
+                println!(
+                    "  Redundant Upper Bd : {}",
+                    format_bytes_human(candidates.redundant_bytes)
+                );
+                println!("  Narrowing Time     : {} ms", candidates.elapsed_ms);
+
+                if hash {
+                    let report = duplicates::find_duplicates(&index, min_size_bytes);
+                    println!(
+                        "  Hashed Files       : {} ({})",
+                        report.hashed_files,
+                        format_bytes_human(report.hashed_bytes)
+                    );
+                    println!("  Duplicate Groups   : {}", report.duplicate_groups);
+                    println!("  Duplicate Files    : {}", report.duplicate_files);
+                    println!(
+                        "  Redundant Size     : {} ({} bytes)",
+                        format_bytes_human(report.redundant_bytes),
+                        report.redundant_bytes
+                    );
+                    println!("  Unreadable Skipped : {}", report.skipped_unreadable);
+                    println!("  Hashing Time       : {} ms", report.elapsed_ms);
+                    println!("  Result             : REPORT ONLY — no file was modified.");
+                    for group in report.groups.iter().take(10) {
+                        println!(
+                            "    - {} copies x {}  sha256 {}",
+                            group.copies,
+                            format_bytes_human(group.size_bytes),
+                            group.sha256
+                        );
+                        for file in group.files.iter().take(3) {
+                            println!("        {}", file.path);
+                        }
+                    }
+                }
+                Some(ExitCode::SUCCESS)
+            }
+            Err(err) => {
+                eprintln!("CoreClean duplicate scan error: {err}");
                 Some(ExitCode::FAILURE)
             }
         },
@@ -194,11 +311,14 @@ fn run_cli_clean(execute: bool, rules_file: Option<String>) -> Option<ExitCode> 
             println!("  Locked / Guarded : {}", report.total_skipped_locked);
             println!("  Failed Items     : {}", report.total_failed);
             println!("  Blocked Safelist : {}", report.total_blocked_safelist);
+            println!("  Identity Verified: {}", report.total_identity_verified);
+            println!("  Identity Rejected: {}", report.total_identity_mismatches);
+            println!("  Scope Filtered   : {}", report.total_skipped_filtered);
             println!("  Elapsed Time     : {} ms", report.elapsed_ms);
             println!("  Audit Database   : {}", report.audit_log_path);
             for rule in &report.rules {
                 println!(
-                    "    - [{}] {}: {} files, {} targeted, {} freed ({} locked/guarded, {} failed, {} safelist blocked)",
+                    "    - [{}] {}: {} files, {} targeted, {} freed ({} locked/guarded, {} failed, {} safelist blocked, {} identity verified, {} identity rejected, {} scope filtered)",
                     rule.category,
                     rule.rule_name,
                     rule.matched_files,
@@ -206,7 +326,10 @@ fn run_cli_clean(execute: bool, rules_file: Option<String>) -> Option<ExitCode> 
                     format_bytes_human(rule.bytes_freed),
                     rule.skipped_locked,
                     rule.failed,
-                    rule.blocked_safelist
+                    rule.blocked_safelist,
+                    rule.identity_verified,
+                    rule.identity_mismatches,
+                    rule.skipped_filtered
                 );
             }
             for item in &report.issue_items {

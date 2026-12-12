@@ -2,10 +2,12 @@ use std::collections::VecDeque;
 
 use serde::Deserialize;
 
+use crate::ipc_contract::{VisibleNodeLabel, VISIBLE_AGGREGATE_LABEL_NAME};
 use crate::ipc_types::GpuNode;
 use crate::mft::{
     FileNode, VolumeIndex, NODE_FLAG_DIR, NODE_FLAG_JUNK, NODE_FLAG_REPARSE, NTFS_ROOT_FRN,
 };
+use crate::snapshot::diff_kind_name;
 
 pub const MAX_VISIBLE_GPU_NODES: usize = 20_000;
 const MAX_DETAILED_CHILDREN: usize = 256;
@@ -19,6 +21,66 @@ const DIE_CONTENT_LEFT: f32 = 0.08;
 const DIE_CONTENT_TOP: f32 = 0.15;
 const DIE_CONTENT_WIDTH: f32 = 0.84;
 const DIE_CONTENT_HEIGHT: f32 = 0.70;
+
+/// Hard cap on the instances one layout build may emit.
+pub const MAX_LAYOUT_NODES: usize = 200_000;
+/// Hard cap on the transient child-index scratch memory of one layout build (32 MiB).
+pub const MAX_LAYOUT_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+/// Hard cap on the total encoded label payload of one visible-node response (2 MiB).
+pub const MAX_VISIBLE_LABEL_BYTES: usize = 2 * 1024 * 1024;
+/// Blocks kept by the bounded flat layout used when a volume exceeds the scratch budget.
+pub const FLAT_LAYOUT_TOP_NODES: usize = 4_096;
+/// Characters of the path tail kept when the label budget forces a shorter path.
+const LABEL_PATH_TAIL_CHARS: usize = 56;
+
+/// Measured footprint and simplification state of one layout build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutStats {
+    pub emitted_nodes: usize,
+    pub omitted_nodes: usize,
+    pub scratch_bytes: usize,
+    pub simplified: bool,
+    pub flat: bool,
+}
+
+/// Analytic scratch footprint of the child index for `node_count` nodes and `edges` child edges.
+#[must_use]
+pub fn layout_scratch_bytes(node_count: usize, edges: usize) -> usize {
+    node_count
+        .saturating_mul(12)
+        .saturating_add(node_count.saturating_add(1).saturating_mul(4))
+        .saturating_add(edges.saturating_mul(4))
+        .saturating_add(node_count.div_ceil(64).saturating_mul(8))
+}
+
+/// Child detail thresholds; they tighten as volumes grow so the emitted block count stays bounded.
+#[derive(Clone, Copy)]
+struct DetailBudget {
+    max_children: usize,
+    min_fraction: f64,
+}
+
+impl DetailBudget {
+    fn for_index(node_count: usize) -> Self {
+        if node_count > 400_000 {
+            Self {
+                max_children: 64,
+                min_fraction: 0.02,
+            }
+        } else if node_count > 150_000 {
+            Self {
+                max_children: 128,
+                min_fraction: 0.01,
+            }
+        } else {
+            Self {
+                max_children: MAX_DETAILED_CHILDREN,
+                min_fraction: MIN_DETAILED_CHILD_FRACTION,
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +149,17 @@ pub fn build_gpu_layout_indexed_from(
     index: &VolumeIndex,
     active_root_id: usize,
 ) -> (Vec<GpuNode>, Vec<usize>, Vec<u64>) {
+    let (layout, node_indices, aggregate_sizes, _) =
+        build_gpu_layout_with_stats(index, active_root_id);
+    (layout, node_indices, aggregate_sizes)
+}
+
+/// Produces the same layout plus its measured footprint and simplification state.
+#[must_use]
+pub fn build_gpu_layout_with_stats(
+    index: &VolumeIndex,
+    active_root_id: usize,
+) -> (Vec<GpuNode>, Vec<usize>, Vec<u64>, LayoutStats) {
     let nodes = &index.nodes;
     let len = nodes.len();
     if active_root_id >= len
@@ -94,80 +167,49 @@ pub fn build_gpu_layout_indexed_from(
         || !nodes[active_root_id].is_dir()
         || nodes[active_root_id].is_reparse()
     {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), LayoutStats::default());
     }
 
-    let mut child_counts = vec![0usize; len];
-    for (idx, node) in nodes.iter().enumerate() {
-        if idx == NTFS_ROOT_FRN as usize || !node.is_in_use() {
-            continue;
-        }
-        let parent = node.parent_frn as usize;
-        if parent < len
-            && parent != idx
-            && nodes[parent].is_in_use()
-            && nodes[parent].is_dir()
-            && !nodes[parent].is_reparse()
-        {
-            child_counts[parent] = child_counts[parent].saturating_add(1);
-        }
+    let scratch_bytes = layout_scratch_bytes(len, len.saturating_sub(1));
+    if len > MAX_LAYOUT_NODES || scratch_bytes > MAX_LAYOUT_SCRATCH_BYTES {
+        return build_flat_layout(index, active_root_id, scratch_bytes);
     }
 
-    let mut offsets = vec![0usize; len + 1];
-    for idx in 0..len {
-        offsets[idx + 1] = offsets[idx].saturating_add(child_counts[idx]);
-    }
-    let mut children = vec![0usize; offsets[len]];
-    let mut write_cursor = offsets[..len].to_vec();
-    for (idx, node) in nodes.iter().enumerate() {
-        if idx == NTFS_ROOT_FRN as usize || !node.is_in_use() {
-            continue;
-        }
-        let parent = node.parent_frn as usize;
-        if parent < len
-            && parent != idx
-            && nodes[parent].is_in_use()
-            && nodes[parent].is_dir()
-            && !nodes[parent].is_reparse()
-        {
-            let slot = write_cursor[parent];
-            children[slot] = idx;
-            write_cursor[parent] += 1;
-        }
-    }
+    let mut child_index = ChildIndex::new(nodes);
 
     let mut sort_queue = VecDeque::from([active_root_id]);
-    let mut sorted_parents = vec![false; len];
+    let mut sorted_parents = vec![0u64; len.div_ceil(64)];
     while let Some(parent) = sort_queue.pop_front() {
-        if parent >= len || sorted_parents[parent] {
+        if parent >= len || bit_is_set(&sorted_parents, parent) {
             continue;
         }
-        sorted_parents[parent] = true;
-        let range = offsets[parent]..offsets[parent + 1];
-        children[range.clone()].sort_unstable_by(|left, right| {
-            nodes[*right]
-                .size
-                .cmp(&nodes[*left].size)
-                .then_with(|| left.cmp(right))
-        });
-        for &child_idx in &children[range] {
-            let child = &nodes[child_idx];
+        bit_set(&mut sorted_parents, parent);
+        child_index.sort_children(parent, nodes);
+        for &child_idx in child_index.children(parent) {
+            let child = &nodes[child_idx as usize];
             if child.is_dir() && !child.is_reparse() {
-                sort_queue.push_back(child_idx);
+                sort_queue.push_back(child_idx as usize);
             }
         }
     }
 
-    let root_start = offsets[active_root_id];
-    let root_end = offsets[active_root_id + 1];
-    let root_children = &children[root_start..root_end];
+    let detail = DetailBudget::for_index(len);
+    let root_children = child_index.children(active_root_id);
     let root_weight = visible_child_weight(root_children, nodes);
     if root_weight == 0 {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            LayoutStats {
+                scratch_bytes,
+                ..LayoutStats::default()
+            },
+        );
     }
 
     let mut queue = VecDeque::with_capacity(root_children.len().min(4096));
-    let root_category = category_for_node(index, active_root_id);
+    let root_category = category_id_for_node(index, active_root_id);
     append_child_tasks(
         &mut queue,
         root_children,
@@ -185,75 +227,340 @@ pub fn build_gpu_layout_indexed_from(
         },
         root_weight,
         index,
+        detail,
     );
 
-    let mut layout =
-        Vec::with_capacity(index.total_files.saturating_add(index.total_dirs) as usize);
-    let mut node_indices = Vec::with_capacity(layout.capacity());
-    let mut aggregate_sizes = Vec::with_capacity(layout.capacity());
-    let total_bytes = index.total_bytes.max(1) as f64;
+    let capacity = len.min(MAX_LAYOUT_NODES);
+    let mut layout = Vec::with_capacity(capacity);
+    let mut node_indices = Vec::with_capacity(capacity);
+    let mut aggregate_sizes = Vec::with_capacity(capacity);
+    let total_bytes = index.total_bytes.max(1);
+    let mut omitted_nodes = 0usize;
     while let Some(task) = queue.pop_front() {
-        let node = nodes[task.node_idx];
         if task.w <= 0.0 || task.h <= 0.0 {
             continue;
         }
-
-        let mut flags = 0.0;
-        let is_junk = if task.aggregate_bytes > 0 {
-            task.aggregate_is_junk
+        if layout.len() >= MAX_LAYOUT_NODES {
+            omitted_nodes += 1;
+            continue;
+        }
+        let node = nodes[task.node_idx];
+        let node_children = if task.aggregate_bytes == 0
+            && node.is_dir()
+            && node.flags & NODE_FLAG_REPARSE == 0
+        {
+            child_index.children(task.node_idx)
         } else {
-            node.flags & NODE_FLAG_JUNK != 0
+            &[]
         };
-        if is_junk {
-            flags += 1.0;
-        }
-        if task.aggregate_bytes == 0 && node.flags & NODE_FLAG_DIR != 0 {
-            flags += GPU_FLAG_DIRECTORY;
-        }
-        if task.aggregate_bytes > 0 {
-            flags += GPU_FLAG_MICRO_AGGREGATE;
-        }
-        let child_weight =
-            if task.aggregate_bytes == 0 && node.is_dir() && node.flags & NODE_FLAG_REPARSE == 0 {
-                let child_start = offsets[task.node_idx];
-                let child_end = offsets[task.node_idx + 1];
-                visible_child_weight(&children[child_start..child_end], nodes)
-            } else {
-                0
-            };
-        if child_weight > 0 {
-            flags += GPU_FLAG_CONTAINER;
-        }
-        let visible_size = if task.aggregate_bytes > 0 {
-            task.aggregate_bytes
+        let child_weight = if node_children.is_empty() {
+            0
         } else {
-            node.size
+            visible_child_weight(node_children, nodes)
         };
-        let gpu_node = GpuNode {
-            x: task.x,
-            y: task.y,
-            w: task.w,
-            h: task.h,
-            depth: task.depth,
-            category_id: task.category_id,
-            flags,
-            heat: ((visible_size as f64 / total_bytes).sqrt() as f32).clamp(0.0, 1.0),
-        };
+        layout.push(task_to_gpu_node(task, node, total_bytes, child_weight > 0));
         node_indices.push(task.node_idx);
         aggregate_sizes.push(task.aggregate_bytes);
-        layout.push(gpu_node);
 
         if child_weight > 0 {
-            let child_start = offsets[task.node_idx];
-            let child_end = offsets[task.node_idx + 1];
-            let node_children = &children[child_start..child_end];
-            append_child_tasks(&mut queue, node_children, nodes, task, child_weight, index);
+            append_child_tasks(
+                &mut queue,
+                node_children,
+                nodes,
+                task,
+                child_weight,
+                index,
+                detail,
+            );
         }
     }
-    (layout, node_indices, aggregate_sizes)
+    let stats = LayoutStats {
+        emitted_nodes: layout.len(),
+        omitted_nodes,
+        scratch_bytes,
+        simplified: omitted_nodes > 0,
+        flat: false,
+    };
+    (layout, node_indices, aggregate_sizes, stats)
 }
 
-fn category_for_node(index: &VolumeIndex, node_idx: usize) -> f32 {
+/// Builds one GPU instance from a laid-out task, preserving the die flag contract.
+fn task_to_gpu_node(
+    task: LayoutTask,
+    node: FileNode,
+    total_bytes: u64,
+    has_container_children: bool,
+) -> GpuNode {
+    let mut flags = 0.0;
+    let is_junk = if task.aggregate_bytes > 0 {
+        task.aggregate_is_junk
+    } else {
+        node.flags & NODE_FLAG_JUNK != 0
+    };
+    if is_junk {
+        flags += 1.0;
+    }
+    if task.aggregate_bytes == 0 && node.flags & NODE_FLAG_DIR != 0 {
+        flags += GPU_FLAG_DIRECTORY;
+    }
+    if task.aggregate_bytes > 0 {
+        flags += GPU_FLAG_MICRO_AGGREGATE;
+    }
+    if has_container_children {
+        flags += GPU_FLAG_CONTAINER;
+    }
+    let visible_size = if task.aggregate_bytes > 0 {
+        task.aggregate_bytes
+    } else {
+        node.size
+    };
+    GpuNode {
+        x: task.x,
+        y: task.y,
+        w: task.w,
+        h: task.h,
+        depth: task.depth,
+        category_id: task.category_id,
+        flags,
+        heat: ((visible_size as f64 / total_bytes.max(1) as f64).sqrt() as f32).clamp(0.0, 1.0),
+    }
+}
+
+/// Bounded fallback for volumes above the scratch budget: a flat top-K die with one remainder cell.
+#[must_use]
+fn build_flat_layout(
+    index: &VolumeIndex,
+    active_root_id: usize,
+    scratch_bytes: usize,
+) -> (Vec<GpuNode>, Vec<usize>, Vec<u64>, LayoutStats) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let nodes = &index.nodes;
+    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(FLAT_LAYOUT_TOP_NODES + 1);
+    let mut subtree_bytes = 0u64;
+    for (idx, node) in nodes.iter().enumerate() {
+        if idx == active_root_id || !node.is_in_use() || node.size == 0 {
+            continue;
+        }
+        if !is_descendant(nodes, idx, active_root_id) {
+            continue;
+        }
+        subtree_bytes = subtree_bytes.saturating_add(node.size);
+        let Ok(node_idx) = u32::try_from(idx) else {
+            continue;
+        };
+        heap.push(Reverse((node.size, node_idx)));
+        if heap.len() > FLAT_LAYOUT_TOP_NODES {
+            heap.pop();
+        }
+    }
+    if subtree_bytes == 0 {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            LayoutStats {
+                scratch_bytes,
+                simplified: true,
+                flat: true,
+                ..LayoutStats::default()
+            },
+        );
+    }
+
+    let mut items: Vec<LayoutTask> = Vec::with_capacity(heap.len() + 1);
+    let mut top_bytes = 0u64;
+    for Reverse((size, node_idx)) in heap {
+        let node_idx = node_idx as usize;
+        top_bytes = top_bytes.saturating_add(size);
+        items.push(LayoutTask {
+            node_idx,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            depth: GPU_HIERARCHY_DEPTH_STEP,
+            category_id: category_id_for_node(index, node_idx),
+            aggregate_bytes: 0,
+            aggregate_is_junk: false,
+        });
+    }
+    let remainder = subtree_bytes.saturating_sub(top_bytes);
+    if remainder > 0 {
+        items.push(LayoutTask {
+            node_idx: active_root_id,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            depth: GPU_HIERARCHY_DEPTH_STEP,
+            category_id: category_id_for_node(index, active_root_id),
+            aggregate_bytes: remainder,
+            aggregate_is_junk: false,
+        });
+    }
+
+    let mut queue = VecDeque::new();
+    append_weighted_tasks(
+        &mut queue,
+        items,
+        nodes,
+        DIE_CONTENT_LEFT,
+        DIE_CONTENT_TOP,
+        DIE_CONTENT_WIDTH,
+        DIE_CONTENT_HEIGHT,
+    );
+    let total_bytes = index.total_bytes.max(1);
+    let mut layout = Vec::with_capacity(queue.len());
+    let mut node_indices = Vec::with_capacity(queue.len());
+    let mut aggregate_sizes = Vec::with_capacity(queue.len());
+    for task in queue {
+        layout.push(task_to_gpu_node(task, nodes[task.node_idx], total_bytes, false));
+        node_indices.push(task.node_idx);
+        aggregate_sizes.push(task.aggregate_bytes);
+    }
+    let stats = LayoutStats {
+        emitted_nodes: layout.len(),
+        omitted_nodes: 0,
+        scratch_bytes,
+        simplified: true,
+        flat: true,
+    };
+    (layout, node_indices, aggregate_sizes, stats)
+}
+
+/// Walks parent links (bounded) to test whether `idx` lives under `ancestor`.
+fn is_descendant(nodes: &[FileNode], mut idx: usize, ancestor: usize) -> bool {
+    for _ in 0..256 {
+        let Some(node) = nodes.get(idx) else {
+            return false;
+        };
+        let parent = node.parent_frn as usize;
+        if parent == idx || parent >= nodes.len() {
+            return false;
+        }
+        if parent == ancestor {
+            return true;
+        }
+        idx = parent;
+    }
+    false
+}
+
+fn bit_is_set(words: &[u64], index: usize) -> bool {
+    words
+        .get(index / 64)
+        .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+}
+
+fn bit_set(words: &mut [u64], index: usize) {
+    if let Some(word) = words.get_mut(index / 64) {
+        *word |= 1u64 << (index % 64);
+    }
+}
+
+/// Compact child index: `u32` offsets and edges keep the transient footprint at 4 bytes per entry.
+struct ChildIndex {
+    offsets: Vec<u32>,
+    children: Vec<u32>,
+}
+
+impl ChildIndex {
+    fn new(nodes: &[FileNode]) -> Self {
+        let len = nodes.len();
+        let mut child_counts = vec![0u32; len];
+        for (idx, node) in nodes.iter().enumerate() {
+            if idx == NTFS_ROOT_FRN as usize || !node.is_in_use() {
+                continue;
+            }
+            let parent = node.parent_frn as usize;
+            if parent < len
+                && parent != idx
+                && nodes[parent].is_in_use()
+                && nodes[parent].is_dir()
+                && !nodes[parent].is_reparse()
+            {
+                child_counts[parent] = child_counts[parent].saturating_add(1);
+            }
+        }
+
+        let mut offsets = vec![0u32; len + 1];
+        for idx in 0..len {
+            offsets[idx + 1] = offsets[idx].saturating_add(child_counts[idx]);
+        }
+        let edge_count = usize::try_from(offsets[len]).unwrap_or(usize::MAX);
+        let mut children = vec![0u32; edge_count];
+        let mut write_cursor = offsets[..len].to_vec();
+        for (idx, node) in nodes.iter().enumerate() {
+            if idx == NTFS_ROOT_FRN as usize || !node.is_in_use() {
+                continue;
+            }
+            let parent = node.parent_frn as usize;
+            if parent < len
+                && parent != idx
+                && nodes[parent].is_in_use()
+                && nodes[parent].is_dir()
+                && !nodes[parent].is_reparse()
+            {
+                let slot = usize::try_from(write_cursor[parent]).unwrap_or(usize::MAX);
+                if let Some(target) = children.get_mut(slot) {
+                    *target = u32::try_from(idx).unwrap_or(u32::MAX);
+                }
+                write_cursor[parent] = write_cursor[parent].saturating_add(1);
+            }
+        }
+
+        Self { offsets, children }
+    }
+
+    fn range(&self, parent: usize) -> std::ops::Range<usize> {
+        let start = self
+            .offsets
+            .get(parent)
+            .copied()
+            .map_or(0, |value| value as usize);
+        let end = self
+            .offsets
+            .get(parent + 1)
+            .copied()
+            .map_or(start, |value| value as usize);
+        start..end.max(start)
+    }
+
+    fn children(&self, parent: usize) -> &[u32] {
+        let range = self.range(parent);
+        &self.children[range]
+    }
+
+    fn sort_children(&mut self, parent: usize, nodes: &[FileNode]) {
+        let range = self.range(parent);
+        self.children[range].sort_unstable_by(|left, right| {
+            nodes[*right as usize]
+                .size
+                .cmp(&nodes[*left as usize].size)
+                .then_with(|| left.cmp(right))
+        });
+    }
+}
+
+/// Shortens a path to its tail so one label can never exhaust the response budget.
+#[must_use]
+fn shorten_path(path: &str, tail_chars: usize) -> String {
+    if path.chars().count() <= tail_chars {
+        return path.to_string();
+    }
+    let mut tail: Vec<char> = path.chars().rev().take(tail_chars).collect();
+    tail.reverse();
+    let mut shortened = String::with_capacity(tail.len() * 3 + 3);
+    shortened.push_str("..\\");
+    shortened.extend(tail);
+    shortened
+}
+
+/// Returns the category id (`0` System, `1` Applications, `2` User Data, `3` Media/Games).
+#[must_use]
+pub fn category_id_for_node(index: &VolumeIndex, node_idx: usize) -> f32 {
     let mut cursor = node_idx;
     let mut guard = 0usize;
     while cursor != NTFS_ROOT_FRN as usize && guard < 256 {
@@ -273,24 +580,25 @@ fn category_for_node(index: &VolumeIndex, node_idx: usize) -> f32 {
     2.0
 }
 
-fn visible_child_weight(children: &[usize], nodes: &[FileNode]) -> u64 {
+fn visible_child_weight(children: &[u32], nodes: &[FileNode]) -> u64 {
     children
         .iter()
-        .map(|&idx| nodes[idx].size)
+        .map(|&idx| nodes[idx as usize].size)
         .filter(|&size| size > 0)
         .fold(0u64, u64::saturating_add)
 }
 
 fn append_child_tasks(
     queue: &mut VecDeque<LayoutTask>,
-    children: &[usize],
+    children: &[u32],
     nodes: &[FileNode],
     parent: LayoutTask,
     total_weight: u64,
     index: &VolumeIndex,
+    detail: DetailBudget,
 ) {
     if parent.depth == 0.0 {
-        append_die_child_tasks(queue, children, nodes, parent, total_weight, index);
+        append_die_child_tasks(queue, children, nodes, parent, total_weight, index, detail);
         return;
     }
 
@@ -308,14 +616,17 @@ fn append_child_tasks(
     let mut detailed_files = 0usize;
     let mut detailed_directories = 0usize;
     let mut aggregate_bytes = [0u64; 2];
-    for &idx in children.iter().filter(|&&idx| nodes[idx].size > 0) {
-        let node = &nodes[idx];
+    for &idx in children
+        .iter()
+        .filter(|&&idx| nodes[idx as usize].size > 0)
+    {
+        let node = &nodes[idx as usize];
         if node.is_dir() {
             detailed_directories += 1;
             continue;
         }
-        let fraction = nodes[idx].size as f64 / total_weight as f64;
-        if detailed_files < MAX_DETAILED_CHILDREN && fraction >= MIN_DETAILED_CHILD_FRACTION {
+        let fraction = node.size as f64 / total_weight as f64;
+        if detailed_files < detail.max_children && fraction >= detail.min_fraction {
             detailed_files += 1;
         } else {
             let group = usize::from(node.flags & NODE_FLAG_JUNK != 0);
@@ -325,24 +636,29 @@ fn append_child_tasks(
 
     let mut items = Vec::with_capacity(detailed_files + detailed_directories + 2);
     let mut detailed_files_left = detailed_files;
-    for idx in children.iter().copied().filter(|&idx| nodes[idx].size > 0) {
-        let node = nodes[idx];
+    for idx in children
+        .iter()
+        .copied()
+        .filter(|&idx| nodes[idx as usize].size > 0)
+    {
+        let node = nodes[idx as usize];
         let is_detailed_file = !node.is_dir()
             && detailed_files_left > 0
-            && node.size as f64 / total_weight as f64 >= MIN_DETAILED_CHILD_FRACTION;
+            && node.size as f64 / total_weight as f64 >= detail.min_fraction;
         if !node.is_dir() && !is_detailed_file {
             continue;
         }
         if is_detailed_file {
             detailed_files_left -= 1;
         }
+        let node_idx = idx as usize;
         let category_id = if parent.node_idx == NTFS_ROOT_FRN as usize {
-            category_id_for_root_name(index.node_name(idx))
+            category_id_for_root_name(index.node_name(node_idx))
         } else {
             parent.category_id
         };
         items.push(LayoutTask {
-            node_idx: idx,
+            node_idx,
             x: 0.0,
             y: 0.0,
             w: 0.0,
@@ -374,24 +690,25 @@ fn append_child_tasks(
 
 fn append_die_child_tasks(
     queue: &mut VecDeque<LayoutTask>,
-    children: &[usize],
+    children: &[u32],
     nodes: &[FileNode],
     parent: LayoutTask,
     total_weight: u64,
     index: &VolumeIndex,
+    detail: DetailBudget,
 ) {
     let mut detailed_files = 0usize;
     let mut aggregate_bytes = [0u64; 2];
     for &node_idx in children
         .iter()
-        .filter(|&&node_idx| nodes[node_idx].size > 0)
+        .filter(|&&node_idx| nodes[node_idx as usize].size > 0)
     {
-        let node = &nodes[node_idx];
+        let node = &nodes[node_idx as usize];
         if node.is_dir() {
             continue;
         }
         let fraction = node.size as f64 / total_weight as f64;
-        if detailed_files < MAX_DETAILED_CHILDREN && fraction >= MIN_DETAILED_CHILD_FRACTION {
+        if detailed_files < detail.max_children && fraction >= detail.min_fraction {
             detailed_files += 1;
         } else {
             let group = usize::from(node.flags & NODE_FLAG_JUNK != 0);
@@ -399,16 +716,17 @@ fn append_die_child_tasks(
         }
     }
 
-    let mut items = Vec::with_capacity(children.len().min(MAX_DETAILED_CHILDREN + 2));
+    let mut items = Vec::with_capacity(children.len().min(detail.max_children + 2));
     let mut detailed_files_left = detailed_files;
-    for &node_idx in children
+    for &raw_idx in children
         .iter()
-        .filter(|&&node_idx| nodes[node_idx].size > 0)
+        .filter(|&&node_idx| nodes[node_idx as usize].size > 0)
     {
+        let node_idx = raw_idx as usize;
         let node = nodes[node_idx];
         let is_detailed_file = !node.is_dir()
             && detailed_files_left > 0
-            && node.size as f64 / total_weight as f64 >= MIN_DETAILED_CHILD_FRACTION;
+            && node.size as f64 / total_weight as f64 >= detail.min_fraction;
         if !node.is_dir() && !is_detailed_file {
             continue;
         }
@@ -667,6 +985,7 @@ pub fn cull_gpu_node_metadata(
     node_indices: &[usize],
     aggregate_sizes: &[u64],
     index: &VolumeIndex,
+    diff: Option<&crate::snapshot::DiffIndex>,
     viewport: GpuViewport,
 ) -> Result<(Vec<usize>, Vec<String>), String> {
     if layout.len() != node_indices.len() || layout.len() != aggregate_sizes.len() {
@@ -676,7 +995,14 @@ pub fn cull_gpu_node_metadata(
     }
 
     let positions = cull_gpu_node_positions(layout, viewport);
-    gpu_node_metadata_at_positions(layout, node_indices, aggregate_sizes, index, &positions)
+    gpu_node_metadata_at_positions(
+        layout,
+        node_indices,
+        aggregate_sizes,
+        index,
+        diff,
+        &positions,
+    )
 }
 
 /// Resolves visible metadata for precomputed layout positions without changing their order.
@@ -685,6 +1011,7 @@ pub fn gpu_node_metadata_at_positions(
     node_indices: &[usize],
     aggregate_sizes: &[u64],
     index: &VolumeIndex,
+    diff: Option<&crate::snapshot::DiffIndex>,
     positions: &[usize],
 ) -> Result<(Vec<usize>, Vec<String>), String> {
     if layout.len() != node_indices.len() || layout.len() != aggregate_sizes.len() {
@@ -695,6 +1022,7 @@ pub fn gpu_node_metadata_at_positions(
 
     let mut visible_indices = Vec::with_capacity(positions.len());
     let mut visible_labels = Vec::with_capacity(positions.len());
+    let mut label_bytes = 0usize;
     for &position in positions {
         let Some(&node_idx) = node_indices.get(position) else {
             return Err(String::from(
@@ -728,21 +1056,43 @@ pub fn gpu_node_metadata_at_positions(
         let junk = gpu_flags & 1 != 0;
         let reclaimable = junk && !crate::cleaner::is_safelisted_path(&path);
         let name = if aggregate_size > 0 {
-            "Micro-cell cache"
+            VISIBLE_AGGREGATE_LABEL_NAME
         } else {
             index.node_name(node_idx)
         };
         let is_aggregate = aggregate_size > 0;
+        let node_diff =
+            diff.and_then(|lookup| lookup.diff_for(u32::try_from(node_idx).unwrap_or(u32::MAX)));
+        debug_assert!(node_diff.is_none_or(|entry| diff_kind_name(entry.kind) != "Unchanged"));
+        // The path is the only unbounded field, so it absorbs the remaining label budget first.
+        let estimated_label_bytes = name
+            .len()
+            .saturating_add(path.len())
+            .saturating_add(96);
+        let label_path = if label_bytes.saturating_add(estimated_label_bytes)
+            > MAX_VISIBLE_LABEL_BYTES
+        {
+            shorten_path(&path, LABEL_PATH_TAIL_CHARS)
+        } else {
+            path
+        };
+        let label = VisibleNodeLabel {
+            name: name.to_string(),
+            size_bytes: size,
+            path: label_path,
+            category_id: gpu_node.category_id as u8,
+            junk,
+            reclaimable,
+            is_directory: !is_aggregate && gpu_flags & 4 != 0,
+            is_aggregate,
+            parent_node_index: node.parent_frn,
+            diff_kind: node_diff.map_or(0, |entry| entry.kind),
+            diff_bytes: node_diff.map_or(0, |entry| entry.delta_bytes),
+        }
+        .encode();
+        label_bytes = label_bytes.saturating_add(label.len());
         visible_indices.push(node_idx);
-        visible_labels.push(format!(
-            "{name}\0{size}\0{path}\0{}\0{}\0{}\0{}\0{}\0{}",
-            gpu_node.category_id as u8,
-            u8::from(junk),
-            u8::from(reclaimable),
-            u8::from(!is_aggregate && gpu_flags & 4 != 0),
-            u8::from(is_aggregate),
-            node.parent_frn
-        ));
+        visible_labels.push(label);
     }
 
     debug_assert_eq!(visible_indices.len(), visible_labels.len());
@@ -804,12 +1154,15 @@ mod tests {
         }
         VolumeIndex {
             volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
             nodes,
             name_arena,
             total_files: 2,
             total_dirs: 1,
             total_bytes: 1000,
             elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
         }
     }
 
@@ -874,12 +1227,15 @@ mod tests {
     fn top_level_functional_blocks_fill_a_centered_cpu_die_without_stripes() {
         let mut index = VolumeIndex {
             volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
             nodes: vec![FileNode::default(); 10],
             name_arena: Vec::new(),
             total_files: 0,
             total_dirs: 4,
             total_bytes: 1000,
             elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
         };
         index.nodes[5] = FileNode {
             size: 1000,
@@ -1025,8 +1381,8 @@ mod tests {
         let mut index = test_index();
         index.nodes.resize(307, FileNode::default());
         index.nodes[6].size = 300;
-        for node_idx in 9..307 {
-            index.nodes[node_idx] = FileNode {
+        for node in index.nodes.iter_mut().take(307).skip(9) {
+            *node = FileNode {
                 size: 1,
                 parent_frn: 6,
                 flags: NODE_FLAG_IN_USE,
@@ -1081,18 +1437,22 @@ mod tests {
             &node_indices,
             &aggregate_sizes,
             &index,
+            None,
             full_viewport(),
         )
         .expect("visible node metadata matches the GPU layout");
 
         assert_eq!(visible_indices, node_indices);
         assert_eq!(labels.len(), layout.len());
-        assert!(labels.iter().all(|label| label.split('\0').count() == 9));
+        assert!(labels.iter().all(
+            |label| label.split('\0').count() == crate::ipc_contract::VISIBLE_LABEL_FIELD_COUNT
+        ));
         assert!(cull_gpu_node_metadata(
             &layout,
             &node_indices,
             &aggregate_sizes[..aggregate_sizes.len() - 1],
             &index,
+            None,
             full_viewport(),
         )
         .is_err());
@@ -1106,5 +1466,142 @@ mod tests {
         viewport = full_viewport();
         viewport.right = viewport.left;
         assert!(viewport.validate().is_err());
+    }
+
+    /// Builds a root -> data -> N files index with slightly varying sizes.
+    fn synthetic_index(node_count: usize, base_size: u64) -> VolumeIndex {
+        let mut nodes = vec![FileNode::default(); node_count + 7];
+        nodes[NTFS_ROOT_FRN as usize] = FileNode {
+            flags: NODE_FLAG_IN_USE | NODE_FLAG_DIR,
+            parent_frn: NTFS_ROOT_FRN,
+            ..FileNode::default()
+        };
+        let mut name_arena = Vec::new();
+        nodes[6] = FileNode {
+            parent_frn: NTFS_ROOT_FRN,
+            flags: NODE_FLAG_IN_USE | NODE_FLAG_DIR,
+            name_offset: 0,
+            name_len: 4,
+            ..FileNode::default()
+        };
+        name_arena.extend_from_slice(b"Data");
+        let mut total_bytes = 0u64;
+        for (idx, node) in nodes
+            .iter_mut()
+            .enumerate()
+            .take(node_count + 7)
+            .skip(7)
+        {
+            let size = base_size.saturating_add(u64::try_from(idx % 97).unwrap_or(0));
+            total_bytes = total_bytes.saturating_add(size);
+            *node = FileNode {
+                size,
+                parent_frn: 6,
+                flags: NODE_FLAG_IN_USE,
+                name_offset: u32::try_from(name_arena.len()).unwrap_or(0),
+                name_len: 8,
+                ..FileNode::default()
+            };
+            name_arena.extend_from_slice(b"file.bin");
+        }
+        nodes[6].size = total_bytes;
+        VolumeIndex {
+            volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
+            nodes,
+            name_arena,
+            total_files: u64::try_from(node_count).unwrap_or(0),
+            total_dirs: 2,
+            total_bytes,
+            elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
+        }
+    }
+
+    #[test]
+    fn large_index_layout_stays_within_the_memory_and_node_budget() {
+        let index = synthetic_index(160_000, 4096);
+        assert!(
+            layout_scratch_bytes(index.nodes.len(), index.nodes.len() - 1)
+                <= MAX_LAYOUT_SCRATCH_BYTES
+        );
+
+        let start = std::time::Instant::now();
+        let (layout, indices, aggregates, stats) =
+            build_gpu_layout_with_stats(&index, NTFS_ROOT_FRN as usize);
+        let elapsed = start.elapsed();
+
+        assert!(!stats.flat);
+        assert_eq!(stats.emitted_nodes, layout.len());
+        assert!(layout.len() <= MAX_LAYOUT_NODES);
+        assert!(stats.scratch_bytes <= MAX_LAYOUT_SCRATCH_BYTES);
+        assert_eq!(layout.len(), indices.len());
+        assert_eq!(layout.len(), aggregates.len());
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "layout of {} nodes took {elapsed:?}",
+            index.nodes.len()
+        );
+        eprintln!(
+            "layout: {} nodes -> {} blocks in {elapsed:?} ({} B scratch)",
+            index.nodes.len(),
+            layout.len(),
+            stats.scratch_bytes
+        );
+    }
+
+    #[test]
+    fn oversized_volumes_fall_back_to_a_bounded_flat_die() {
+        let index = synthetic_index(MAX_LAYOUT_NODES + 10, 1024);
+        let (layout, indices, aggregates, stats) =
+            build_gpu_layout_with_stats(&index, NTFS_ROOT_FRN as usize);
+
+        assert!(stats.flat && stats.simplified);
+        assert!(layout.len() <= FLAT_LAYOUT_TOP_NODES + 2);
+        assert_eq!(layout.len(), indices.len());
+        assert_eq!(layout.len(), aggregates.len());
+        assert!(
+            aggregates.iter().any(|&size| size > 0),
+            "the remainder cell keeps the volume total visible"
+        );
+        assert!(layout.iter().all(|node| {
+            node.x >= DIE_CONTENT_LEFT - f32::EPSILON
+                && node.y >= DIE_CONTENT_TOP - f32::EPSILON
+                && node.x + node.w <= DIE_CONTENT_LEFT + DIE_CONTENT_WIDTH + 0.001
+                && node.y + node.h <= DIE_CONTENT_TOP + DIE_CONTENT_HEIGHT + 0.001
+        }));
+    }
+
+    #[test]
+    fn label_paths_are_shortened_from_the_left_without_splitting_characters() {
+        let long = r"C:\Users\Example\AppData\Local\Microsoft\Windows\Explorer\thumbcache_256.db";
+        let shortened = shorten_path(long, 24);
+        assert!(shortened.starts_with("..\\"));
+        assert!(long.ends_with(shortened.trim_start_matches("..\\")));
+        assert_eq!(shorten_path(r"C:\short", 24), r"C:\short");
+
+        let unicode = "C:\\Ünicode\\Şehir\\dosya.txt";
+        let shortened_unicode = shorten_path(unicode, 6);
+        assert!(shortened_unicode.starts_with("..\\"));
+        assert!(unicode.ends_with(shortened_unicode.trim_start_matches("..\\")));
+        assert!(shortened_unicode.chars().count() <= 9);
+    }
+
+    #[test]
+    fn visible_labels_never_exceed_the_payload_budget() {
+        let index = synthetic_index(64, 4096);
+        let (layout, node_indices, aggregate_sizes) = build_gpu_layout_indexed(&index);
+        let (_, labels) = cull_gpu_node_metadata(
+            &layout,
+            &node_indices,
+            &aggregate_sizes,
+            &index,
+            None,
+            full_viewport(),
+        )
+        .expect("visible metadata");
+        let total: usize = labels.iter().map(String::len).sum();
+        assert!(total <= MAX_VISIBLE_LABEL_BYTES);
     }
 }

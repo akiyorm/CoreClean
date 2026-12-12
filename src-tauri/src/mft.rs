@@ -58,6 +58,11 @@ pub struct FileNode {
     pub name_len: u16,
     /// Bitmask of `NODE_FLAG_*` constants.
     pub flags: u16,
+    /// NTFS sequence counter copied from the MFT record header (`0x10`).
+    ///
+    /// Together with the record index this forms the 64-bit NTFS file reference
+    /// number that the cleaner re-validates before deleting a scanned target.
+    pub sequence: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<FileNode>() == 24);
@@ -93,12 +98,18 @@ pub struct MftRun {
 #[derive(Debug)]
 pub struct VolumeIndex {
     pub volume_root: String,
+    /// Volume serial number owning `volume_root`, captured during the scan.
+    pub volume_serial: u32,
     pub nodes: Vec<FileNode>,
     pub name_arena: Vec<u8>,
     pub total_files: u64,
     pub total_dirs: u64,
     pub total_bytes: u64,
     pub elapsed_ms: u64,
+    /// USN Journal identifier captured by the scan (`0` when the journal is unavailable).
+    pub journal_id: u64,
+    /// Next USN cursor that an incremental sync must replay.
+    pub journal_next_usn: i64,
 }
 
 impl VolumeIndex {
@@ -403,15 +414,20 @@ pub fn scan_ntfs_volume(volume_input: &str) -> Result<VolumeIndex, String> {
 
     let (total_files, total_dirs, total_bytes) = aggregate_directory_sizes(&mut nodes);
     let elapsed_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let volume_serial = crate::identity::volume_serial_for_root(&volume_root)?;
+    let journal = crate::incremental::capture_baseline(&volume_root);
 
     Ok(VolumeIndex {
         volume_root,
+        volume_serial,
         nodes,
         name_arena,
         total_files,
         total_dirs,
         total_bytes,
         elapsed_ms,
+        journal_id: journal.journal_id,
+        journal_next_usn: journal.next_usn,
     })
 }
 
@@ -733,6 +749,8 @@ pub fn parse_mft_record(
         record[39],
     ]);
     let base_frn = (base_ref_raw & 0x0000_FFFF_FFFF_FFFF) as u32;
+    // Sequence counter at header offset 0x10; advanced by NTFS whenever a record is reused.
+    let sequence = u16::from_le_bytes([record[16], record[17]]);
 
     let mut attr_off = u16::from_le_bytes([record[20], record[21]]) as usize;
     let mut data_size: u64 = 0;
@@ -905,6 +923,7 @@ pub fn parse_mft_record(
         name_offset,
         name_len,
         flags,
+        sequence,
     };
 }
 
@@ -1026,6 +1045,9 @@ pub fn aggregate_directory_sizes(nodes: &mut [FileNode]) -> (u64, u64, u64) {
 mod tests {
     use super::*;
 
+    /// Sequence counter written into every synthetic MFT record header.
+    const SYNTHETIC_SEQUENCE: u16 = 0x002A;
+
     fn append_file_name_attribute(record: &mut [u8], name: &str, namespace: u8) {
         let mut attr_off = u16::from_le_bytes([record[20], record[21]]) as usize;
         loop {
@@ -1080,6 +1102,8 @@ mod tests {
         // USA offset = 0x30 (48), USA count = 3 (header + two 512-byte sectors)
         rec[4..6].copy_from_slice(&48u16.to_le_bytes());
         rec[6..8].copy_from_slice(&3u16.to_le_bytes());
+        // NTFS sequence counter (header offset 0x10)
+        rec[16..18].copy_from_slice(&SYNTHETIC_SEQUENCE.to_le_bytes());
         // First attribute offset = 0x38 (56)
         rec[20..22].copy_from_slice(&56u16.to_le_bytes());
         let mut flags = 0u16;
@@ -1186,12 +1210,15 @@ mod tests {
 
         let index = VolumeIndex {
             volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
             nodes,
             name_arena,
             total_files: 0,
             total_dirs: 0,
             total_bytes: 0,
             elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
         };
         assert_eq!(index.node_name(6), "Win32Name");
     }
@@ -1238,17 +1265,54 @@ mod tests {
 
         let index = VolumeIndex {
             volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
             nodes,
             name_arena: arena,
             total_files: files,
             total_dirs: dirs,
             total_bytes: total,
             elapsed_ms: 1,
+            journal_id: 0,
+            journal_next_usn: 0,
         };
         assert_eq!(index.build_full_path(31), r"C:\Games\archive.pak");
         let top = index.top_directories(5);
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].path, r"C:\Games");
         assert_eq!(top[0].size_bytes, 4096);
+    }
+
+    #[test]
+    fn parses_the_mft_sequence_counter_inside_the_compact_file_node() {
+        let mut nodes = vec![FileNode::default(); 8];
+        let mut arena = Vec::new();
+        let mut record = build_synthetic_mft_record(true, false, 5, 0, "cache.tmp", 1, Some(256));
+        parse_mft_record(&mut record, 7, &mut nodes, &mut arena);
+
+        assert_eq!(nodes[7].sequence, SYNTHETIC_SEQUENCE);
+        assert_eq!(
+            std::mem::size_of::<FileNode>(),
+            24,
+            "the sequence counter must stay inside the 24-byte arena record"
+        );
+        let index = VolumeIndex {
+            volume_root: String::from("C:\\"),
+            volume_serial: 0x1A2B_3C4D,
+            nodes,
+            name_arena: arena,
+            total_files: 1,
+            total_dirs: 0,
+            total_bytes: 256,
+            elapsed_ms: 0,
+            journal_id: 0,
+            journal_next_usn: 0,
+        };
+        assert_eq!(
+            crate::identity::identity_from_index(&index, 7),
+            Some(crate::identity::TargetIdentity::new(
+                0x1A2B_3C4D,
+                crate::identity::TargetIdentity::compose_file_id(SYNTHETIC_SEQUENCE, 7)
+            ))
+        );
     }
 }

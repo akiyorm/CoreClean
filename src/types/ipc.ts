@@ -6,6 +6,18 @@ export const GPU_NODE_BYTES = 32;
 export const GPU_NODE_FLOATS = 8;
 export const GPU_NODE_MAX_VISIBLE = 20000;
 
+/** Number of NUL-separated fields in one visible-node label. */
+export const GPU_NODE_LABEL_FIELDS = 11;
+
+/** Separator between the fields of one visible-node label. */
+export const GPU_NODE_LABEL_SEPARATOR = "\0";
+
+/** Category display names indexed by the `category_id` field. */
+export const GPU_CATEGORY_NAMES = ["System", "Applications", "User Data", "Media/Games"] as const;
+
+/** Snapshot comparison kinds carried by the label diff field. */
+export const GPU_DIFF_KIND_NAMES = ["Unchanged", "Added", "Removed", "Grown", "Shrunk"] as const;
+
 export interface GpuNodeMetadataBuffers {
   layoutRevision: number;
   indices: number[];
@@ -28,6 +40,89 @@ export const enum GpuNodeFlag {
   Locked = 2,
   Directory = 4,
   MicroAggregate = 16,
+}
+
+export interface GpuNodeMetadata {
+  name: string;
+  sizeBytes: number;
+  path: string;
+  category: string;
+  junk: boolean;
+  reclaimable: boolean;
+  isDirectory: boolean;
+  isAggregate: boolean;
+  parentNodeIndex: number;
+  diffKind: number;
+  deltaBytes: number;
+}
+
+/**
+ * Decodes one Rust-encoded visible-node label (`name\0size\0path\0category\0...`).
+ *
+ * Throws when the backend and renderer disagree about the field count, the flag
+ * encoding, or the numeric ranges, so a contract drift can never reach the HUD.
+ */
+export function parseGpuNodeLabel(label: string, index: number): GpuNodeMetadata {
+  const fields = label.split(GPU_NODE_LABEL_SEPARATOR);
+  if (
+    fields.length !== GPU_NODE_LABEL_FIELDS ||
+    fields[0].length === 0 ||
+    fields[2].length === 0 ||
+    fields.slice(4, 8).some((field) => field !== "0" && field !== "1")
+  ) {
+    throw new Error(`Invalid visible GPU metadata at index ${index}.`);
+  }
+  const sizeBytes = Number(fields[1]);
+  const categoryId = Number(fields[3]);
+  const parentNodeIndex = Number(fields[8]);
+  const diffKind = Number(fields[9]);
+  const deltaBytes = Number(fields[10]);
+  if (
+    !Number.isFinite(sizeBytes) ||
+    sizeBytes < 0 ||
+    !Number.isInteger(categoryId) ||
+    categoryId < 0 ||
+    categoryId > 3 ||
+    !Number.isSafeInteger(parentNodeIndex) ||
+    parentNodeIndex < 0 ||
+    !Number.isInteger(diffKind) ||
+    diffKind < 0 ||
+    diffKind > 4 ||
+    !Number.isSafeInteger(deltaBytes)
+  ) {
+    throw new Error(`Invalid visible GPU metadata values at index ${index}.`);
+  }
+  return {
+    name: fields[0],
+    sizeBytes,
+    path: fields[2],
+    category: GPU_CATEGORY_NAMES[categoryId],
+    junk: fields[4] === "1",
+    reclaimable: fields[5] === "1",
+    isDirectory: fields[6] === "1",
+    isAggregate: fields[7] === "1",
+    parentNodeIndex,
+    diffKind,
+    deltaBytes,
+  };
+}
+
+/**
+ * Returns `true` when a layout revision response no longer matches the revision a
+ * request observed. Non-integer or negative revisions are rejected as malformed.
+ */
+export function isStaleLayoutRevision(requested: number, received: number): boolean {
+  if (
+    !Number.isSafeInteger(requested) ||
+    !Number.isSafeInteger(received) ||
+    requested < 0 ||
+    received < 0
+  ) {
+    throw new Error(
+      `Invalid GPU layout revision handshake: requested ${requested}, received ${received}.`
+    );
+  }
+  return requested !== received;
 }
 
 /**

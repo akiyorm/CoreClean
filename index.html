@@ -23,7 +23,7 @@
           <div class="titlebar-brand" data-tauri-drag-region>
             <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
             <span class="brand-title" data-tauri-drag-region>CoreClean</span>
-            <span class="version-badge" data-tauri-drag-region>core1.0_.v1.26dc3-0128</span>
+            <span class="version-badge" data-tauri-drag-region>core1.0_.v2.26dc3-0240</span>
           </div>
 
           <div class="titlebar-scan-controls">
@@ -56,6 +56,27 @@
           >
             Dry-Run Preview
           </button>
+
+          <div class="index-search" role="search">
+            <input
+              id="index-search-input"
+              class="search-input"
+              type="search"
+              placeholder="Search index"
+              aria-label="Search indexed file and folder names or paths"
+              title="Search the indexed MFT arenas by name or path. Enter focuses the selected result on the die."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <span id="index-search-summary" class="search-summary" hidden></span>
+            <div
+              id="index-search-results"
+              class="search-results"
+              role="listbox"
+              aria-label="Index search results"
+              hidden
+            ></div>
+          </div>
           </div>
 
           <div class="titlebar-right">
@@ -140,6 +161,7 @@
           Highlight Junk
         </button>
         <span id="reclaimable-total" class="reclaimable-total">Reclaimable: Run Preview</span>
+        <span id="layout-status" class="layout-status" title="Layout memory budget and simplification state" hidden></span>
         <button id="btn-map-outdated" type="button" class="map-outdated" hidden>
           Map Outdated · Refresh
         </button>
@@ -197,6 +219,55 @@
             </button>
           </div>
         </div>
+
+        <details id="cleaner-rules-panel" class="audit-panel">
+          <summary>Cleaner Rules &amp; Scope</summary>
+          <div class="audit-header">
+            <span class="audit-note">
+              Per-rule include/exclude paths and size or age limits. The compile-time safelist always wins.
+            </span>
+            <div class="diff-actions">
+              <button id="btn-refresh-rules" type="button" class="hud-btn">Reload Rules</button>
+              <button id="btn-reset-rules" type="button" class="hud-btn">Reset All Overrides</button>
+            </div>
+          </div>
+          <div id="cleaner-rules-list" class="rules-list"></div>
+        </details>
+
+        <details id="duplicate-panel" class="audit-panel">
+          <summary>Duplicate Files</summary>
+          <div class="audit-header">
+            <span class="audit-note">
+              Candidates are narrowed by size and attributes from the index; SHA-256 hashes run only
+              when you start them. Report only — nothing is ever deleted from this panel.
+            </span>
+            <div class="diff-actions">
+              <label class="rule-inline-field">
+                <span>Min size (MB)</span>
+                <input id="dup-min-size" type="number" min="1" max="4096" step="1" value="1" class="rule-input" />
+              </label>
+              <button id="btn-dup-scan" type="button" class="hud-btn">Find Candidates</button>
+              <button id="btn-dup-hash" type="button" class="hud-btn hud-btn-primary">Hash &amp; Report</button>
+            </div>
+          </div>
+          <div id="dup-metrics" class="drawer-metrics"></div>
+          <div id="dup-list" class="scan-diff-list"></div>
+        </details>
+
+        <details id="scan-diff-panel" class="audit-panel">
+          <summary>Scan Comparison</summary>
+          <div class="audit-header">
+            <span class="audit-note">
+              Two verified snapshots matched by NTFS file reference, with per-path byte deltas
+            </span>
+            <div class="diff-actions">
+              <button id="btn-refresh-diff" type="button" class="hud-btn">Refresh Comparison</button>
+              <button id="btn-capture-baseline" type="button" class="hud-btn">Set Baseline</button>
+            </div>
+          </div>
+          <div id="scan-diff-metrics" class="drawer-metrics"></div>
+          <div id="scan-diff-list" class="scan-diff-list"></div>
+        </details>
 
         <details id="audit-history-panel" class="audit-panel">
           <summary>SQLite Audit History</summary>

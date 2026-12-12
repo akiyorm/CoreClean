@@ -99,17 +99,8 @@ impl Drop for DiskMonitor {
     }
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct UsnJournalDataV0 {
-    journal_id: u64,
-    first_usn: i64,
-    next_usn: i64,
-    lowest_valid_usn: i64,
-    max_usn: i64,
-    maximum_size: u64,
-    allocation_delta: u64,
-}
+// Single source of truth for the FSCTL_QUERY_USN_JOURNAL payload layout.
+use crate::incremental::UsnJournalData as UsnJournalDataV0;
 
 #[repr(C)]
 struct ReadUsnJournalDataV0 {

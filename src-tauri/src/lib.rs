@@ -1,9 +1,16 @@
 pub mod cleaner;
 pub mod cli;
+pub mod duplicates;
 pub mod gpu_layout;
+pub mod identity;
+pub mod incremental;
+pub mod ipc_contract;
 pub mod ipc_types;
 pub mod mft;
 pub mod platform;
+pub mod rule_overrides;
+pub mod search;
+pub mod snapshot;
 
 #[cfg(not(test))]
 mod app_runtime {
@@ -13,10 +20,12 @@ mod app_runtime {
 
     use crate::gpu_layout::{
         build_gpu_layout_indexed, build_gpu_layout_indexed_from, category_id_for_root_name,
-        cull_gpu_node_positions, cull_gpu_nodes, gpu_node_metadata_at_positions, GpuViewport,
+        cull_gpu_node_positions, cull_gpu_nodes, gpu_node_metadata_at_positions, layout_scratch_bytes,
+        GpuViewport, MAX_LAYOUT_NODES, MAX_LAYOUT_SCRATCH_BYTES, MAX_VISIBLE_LABEL_BYTES,
     };
+    use crate::ipc_contract::{validate_visible_metadata, LayoutRevision, VisibleGpuNodeMetadata};
     use crate::ipc_types::{gpu_nodes_as_bytes, GpuNode};
-    use crate::{cleaner, mft, platform};
+    use crate::{cleaner, duplicates, incremental, mft, platform, rule_overrides, search, snapshot};
     use tauri::Manager;
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -59,6 +68,10 @@ mod app_runtime {
         pub volume_index: Mutex<Option<mft::VolumeIndex>>,
         pub gpu_layout: Mutex<GpuLayout>,
         pub disk_monitor: Mutex<Option<platform::DiskMonitor>>,
+        /// Baseline snapshot kept for the comparative scan view.
+        pub scan_snapshot: Mutex<Option<snapshot::ScanSnapshot>>,
+        /// Latest comparison between the baseline snapshot and the live index.
+        pub scan_diff: Mutex<Option<Arc<snapshot::DiffState>>>,
     }
 
     pub struct GpuLayout {
@@ -66,15 +79,7 @@ mod app_runtime {
         pub node_indices: Arc<[usize]>,
         pub aggregate_sizes: Arc<[u64]>,
         pub active_root_id: usize,
-        pub revision: u64,
-    }
-
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct VisibleGpuNodeMetadata {
-        layout_revision: u64,
-        indices: Vec<usize>,
-        labels: Vec<String>,
+        pub revision: LayoutRevision,
     }
 
     #[derive(Debug, Clone, serde::Serialize)]
@@ -186,6 +191,23 @@ mod app_runtime {
             .map_err(|err| format!("MFT worker thread panicked: {err}"))??;
 
         let summary = index.summary(20);
+
+        // Comparative scan view: compare this scan with the stored verified baseline.
+        let mut snapshot_guard = state
+            .scan_snapshot
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan snapshot state lock."))?;
+        let comparison = snapshot_guard
+            .as_ref()
+            .filter(|baseline| baseline.volume_serial == index.volume_serial)
+            .map(|baseline| Arc::new(snapshot::compare(baseline, &index)));
+        // The first verified scan of a volume becomes the comparison baseline; later scans are
+        // compared against it, so the panel always shows "baseline snapshot vs current index".
+        let needs_baseline = snapshot_guard
+            .as_ref()
+            .is_none_or(|baseline| baseline.volume_serial != index.volume_serial);
+        let next_baseline = needs_baseline.then(|| snapshot::ScanSnapshot::capture(&index));
+
         let mut volume_index = state
             .volume_index
             .lock()
@@ -194,7 +216,7 @@ mod app_runtime {
             .gpu_layout
             .lock()
             .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
-        let revision = gpu_layout.revision.wrapping_add(1);
+        let revision = gpu_layout.revision.next();
         *volume_index = Some(index);
         *gpu_layout = GpuLayout {
             nodes: gpu_nodes,
@@ -203,6 +225,13 @@ mod app_runtime {
             active_root_id: mft::NTFS_ROOT_FRN as usize,
             revision,
         };
+        if let Some(baseline) = next_baseline {
+            *snapshot_guard = Some(baseline);
+        }
+        *state
+            .scan_diff
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan diff state lock."))? = comparison;
 
         Ok(summary)
     }
@@ -212,7 +241,7 @@ mod app_runtime {
         node_index: usize,
         state: tauri::State<'_, AppState>,
     ) -> Result<String, String> {
-        let (mut owned_index, expected_revision) = {
+        let (mut owned_index, previous_revision, expected_revision) = {
             let mut guard = state
                 .volume_index
                 .lock()
@@ -234,7 +263,7 @@ mod app_runtime {
                 .lock()
                 .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?
                 .revision;
-            (guard.take(), revision)
+            (guard.take(), revision, revision.next())
         };
         let Some(index) = owned_index.as_ref() else {
             return Err(String::from("No NTFS volume is currently indexed."));
@@ -260,12 +289,12 @@ mod app_runtime {
             .gpu_layout
             .lock()
             .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
-        if volume_index.is_some() || gpu_layout.revision != expected_revision {
+        if volume_index.is_some() || !gpu_layout.revision.is_current(previous_revision) {
             return Err(String::from(
                 "The GPU layout changed during folder navigation. Please retry.",
             ));
         }
-        let revision = expected_revision.wrapping_add(1);
+        let revision = expected_revision;
         *volume_index = Some(returned_index);
         *gpu_layout = GpuLayout {
             nodes: Arc::<[GpuNode]>::from(nodes),
@@ -374,7 +403,8 @@ mod app_runtime {
             .gpu_layout
             .lock()
             .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?
-            .revision)
+            .revision
+            .value())
     }
 
     #[tauri::command]
@@ -410,7 +440,7 @@ mod app_runtime {
         .map_err(|err| format!("GPU label worker thread panicked: {err}"))?;
         if visible_positions.is_empty() {
             return Ok(VisibleGpuNodeMetadata {
-                layout_revision,
+                layout_revision: layout_revision.value(),
                 indices: Vec::new(),
                 labels: Vec::new(),
             });
@@ -424,22 +454,446 @@ mod app_runtime {
                 "GPU metadata is temporarily unavailable while the NTFS index is updating.",
             ));
         };
+        let diff_state = state
+            .scan_diff
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan diff state lock."))?
+            .clone();
         let (indices, labels) = gpu_node_metadata_at_positions(
             &nodes,
             &node_indices,
             &aggregate_sizes,
             index,
+            diff_state.as_deref().map(|state| &state.index),
             &visible_positions,
         )?;
-        if indices.len() != visible_positions.len() || labels.len() != visible_positions.len() {
-            return Err(String::from(
-                "GPU metadata buffers do not match the visible node count.",
-            ));
-        }
+        validate_visible_metadata(visible_positions.len(), &indices, &labels)?;
         Ok(VisibleGpuNodeMetadata {
-            layout_revision,
+            layout_revision: layout_revision.value(),
             indices,
             labels,
+        })
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SearchFocusResult {
+        node_index: usize,
+        path: String,
+        layout_root_id: usize,
+        layout_revision: u64,
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct IncrementalSyncReport {
+        applied: bool,
+        requires_full_rescan: bool,
+        reason: String,
+        created: u64,
+        deleted: u64,
+        renamed: u64,
+        resized: u64,
+        replayed_records: usize,
+        total_files: u64,
+        total_dirs: u64,
+        total_bytes: u64,
+        next_usn: i64,
+        layout_revision: u64,
+    }
+
+    impl IncrementalSyncReport {
+        fn pending(reason: String, requires_full_rescan: bool, index: &mft::VolumeIndex) -> Self {
+            Self {
+                applied: false,
+                requires_full_rescan,
+                reason,
+                created: 0,
+                deleted: 0,
+                renamed: 0,
+                resized: 0,
+                replayed_records: 0,
+                total_files: index.total_files,
+                total_dirs: index.total_dirs,
+                total_bytes: index.total_bytes,
+                next_usn: index.journal_next_usn,
+                layout_revision: 0,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SnapshotCapture {
+        captured_unix: i64,
+        total_bytes: u64,
+        node_count: usize,
+        volume_serial: String,
+    }
+
+    #[tauri::command]
+    fn search_volume_index(
+        query: String,
+        limit: Option<usize>,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<search::SearchReport, String> {
+        let index = state
+            .volume_index
+            .lock()
+            .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+        let Some(index) = index.as_ref() else {
+            return Err(String::from("Index an NTFS volume before searching it."));
+        };
+        search::search_index(index, &query, limit.unwrap_or(40))
+    }
+
+    #[tauri::command]
+    async fn focus_search_result(
+        node_index: usize,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<SearchFocusResult, String> {
+        let (mut owned_index, previous_revision, next_revision, layout_root_id, path) = {
+            let mut guard = state
+                .volume_index
+                .lock()
+                .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+            let Some(index) = guard.as_ref() else {
+                return Err(String::from("Index an NTFS volume before searching it."));
+            };
+            let layout_root_id = search::resolve_layout_root(index, node_index)?;
+            let path = index.build_full_path(node_index);
+            let revision = state
+                .gpu_layout
+                .lock()
+                .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?
+                .revision;
+            (
+                guard.take(),
+                revision,
+                revision.next(),
+                layout_root_id,
+                path,
+            )
+        };
+        let built_index = owned_index
+            .take()
+            .ok_or_else(|| String::from("The volume index became unavailable."))?;
+        let (returned_index, (nodes, node_indices, aggregate_sizes)) =
+            tauri::async_runtime::spawn_blocking(move || {
+                let layout = build_gpu_layout_indexed_from(&built_index, layout_root_id);
+                (built_index, layout)
+            })
+            .await
+            .map_err(|err| format!("Search focus worker thread panicked: {err}"))?;
+
+        let mut volume_index = state
+            .volume_index
+            .lock()
+            .map_err(|_| String::from("Failed to restore volume index state lock."))?;
+        let mut gpu_layout = state
+            .gpu_layout
+            .lock()
+            .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
+        let mut layout_revision = gpu_layout.revision.value();
+        if volume_index.is_none() {
+            *volume_index = Some(returned_index);
+            if gpu_layout.revision.is_current(previous_revision) {
+                *gpu_layout = GpuLayout {
+                    nodes: Arc::<[GpuNode]>::from(nodes),
+                    node_indices: Arc::<[usize]>::from(node_indices),
+                    aggregate_sizes: Arc::<[u64]>::from(aggregate_sizes),
+                    active_root_id: layout_root_id,
+                    revision: next_revision,
+                };
+                layout_revision = next_revision.value();
+            }
+        }
+        Ok(SearchFocusResult {
+            node_index,
+            path,
+            layout_root_id,
+            layout_revision,
+        })
+    }
+
+    #[tauri::command]
+    async fn sync_index_incremental(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<IncrementalSyncReport, String> {
+        let (
+            owned_index,
+            previous_revision,
+            next_revision,
+            active_root_id,
+            volume_root,
+            volume_serial,
+            baseline,
+        ) = {
+            let mut guard = state
+                .volume_index
+                .lock()
+                .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+            let Some(index) = guard.as_ref() else {
+                return Err(String::from("No NTFS volume is currently indexed."));
+            };
+            let volume_root = index.volume_root.clone();
+            let volume_serial = index.volume_serial;
+            let baseline = incremental::UsnBaseline::from_index(index);
+            let layout = state
+                .gpu_layout
+                .lock()
+                .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
+            (
+                guard.take(),
+                layout.revision,
+                layout.revision.next(),
+                layout.active_root_id,
+                volume_root,
+                volume_serial,
+                baseline,
+            )
+        };
+
+        let (returned_index, result, layout) = tauri::async_runtime::spawn_blocking(move || {
+            let mut owned = owned_index;
+            let mut layout = None;
+            let result = match owned.as_mut() {
+                None => Err(String::from("No NTFS volume is currently indexed.")),
+                Some(index) => {
+                    match incremental::read_changes(&volume_root, volume_serial, baseline) {
+                        incremental::UsnSyncOutcome::Unavailable { reason } => {
+                            Ok(IncrementalSyncReport::pending(reason, false, index))
+                        }
+                        incremental::UsnSyncOutcome::Stale { reason } => {
+                            Ok(IncrementalSyncReport::pending(reason, true, index))
+                        }
+                        incremental::UsnSyncOutcome::Applied { next_usn, changes } => {
+                            let replayed_records = changes.len();
+                            let stats = incremental::apply_changes(index, &changes);
+                            index.journal_next_usn = next_usn;
+                            if stats.created + stats.deleted + stats.renamed + stats.resized > 0 {
+                                layout = Some(build_gpu_layout_indexed_from(index, active_root_id));
+                            }
+                            Ok(IncrementalSyncReport {
+                                applied: true,
+                                requires_full_rescan: false,
+                                reason: String::from("USN Journal changes applied to the index."),
+                                created: stats.created,
+                                deleted: stats.deleted,
+                                renamed: stats.renamed,
+                                resized: stats.resized,
+                                replayed_records,
+                                total_files: stats.total_files,
+                                total_dirs: stats.total_dirs,
+                                total_bytes: stats.total_bytes,
+                                next_usn,
+                                layout_revision: 0,
+                            })
+                        }
+                    }
+                }
+            };
+            (owned, result, layout)
+        })
+        .await
+        .map_err(|err| format!("USN sync worker thread panicked: {err}"))?;
+
+        let mut volume_index = state
+            .volume_index
+            .lock()
+            .map_err(|_| String::from("Failed to restore volume index state lock."))?;
+        let mut gpu_layout = state
+            .gpu_layout
+            .lock()
+            .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
+        if volume_index.is_none() {
+            *volume_index = returned_index;
+        }
+        if let (Some((nodes, node_indices, aggregate_sizes)), true) =
+            (layout, gpu_layout.revision.is_current(previous_revision))
+        {
+            *gpu_layout = GpuLayout {
+                nodes: Arc::<[GpuNode]>::from(nodes),
+                node_indices: Arc::<[usize]>::from(node_indices),
+                aggregate_sizes: Arc::<[u64]>::from(aggregate_sizes),
+                active_root_id,
+                revision: next_revision,
+            };
+        }
+        let mut report = result?;
+        report.layout_revision = gpu_layout.revision.value();
+        Ok(report)
+    }
+
+    #[tauri::command]
+    fn get_scan_diff(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<Option<snapshot::ScanDiff>, String> {
+        let baseline = state
+            .scan_snapshot
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan snapshot state lock."))?;
+        let Some(baseline) = baseline.as_ref() else {
+            return Ok(None);
+        };
+        let index = state
+            .volume_index
+            .lock()
+            .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+        let Some(index) = index.as_ref() else {
+            return Err(String::from(
+                "Index an NTFS volume before comparing scan snapshots.",
+            ));
+        };
+        if baseline.volume_serial != index.volume_serial {
+            return Ok(None);
+        }
+        let computed = snapshot::compare(baseline, index);
+        let summary = computed.summary.clone();
+        *state
+            .scan_diff
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan diff state lock."))? =
+            Some(Arc::new(computed));
+        Ok(Some(summary))
+    }
+
+    #[tauri::command]
+    fn capture_baseline_snapshot(
+        state: tauri::State<'_, AppState>,
+    ) -> Result<SnapshotCapture, String> {
+        let capture = {
+            let index = state
+                .volume_index
+                .lock()
+                .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+            let Some(index) = index.as_ref() else {
+                return Err(String::from(
+                    "Index an NTFS volume before capturing a baseline snapshot.",
+                ));
+            };
+            snapshot::ScanSnapshot::capture(index)
+        };
+        let result = SnapshotCapture {
+            captured_unix: capture.captured_unix,
+            total_bytes: capture.total_bytes,
+            node_count: capture.nodes.len(),
+            volume_serial: format!("0x{:08X}", capture.volume_serial),
+        };
+        *state
+            .scan_snapshot
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan snapshot state lock."))? =
+            Some(capture);
+        *state
+            .scan_diff
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan diff state lock."))? = None;
+        Ok(result)
+    }
+
+    /// Memory and simplification state of the currently published layout.
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LayoutStatus {
+        layout_revision: u64,
+        total_nodes: usize,
+        emitted_nodes: usize,
+        scratch_bytes: usize,
+        scratch_budget_bytes: usize,
+        node_budget: usize,
+        label_budget_bytes: usize,
+        simplified: bool,
+        flat: bool,
+    }
+
+    #[tauri::command]
+    fn scan_duplicate_candidates(
+        min_size_bytes: Option<u64>,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<duplicates::DuplicateCandidateReport, String> {
+        let index = state
+            .volume_index
+            .lock()
+            .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+        let Some(index) = index.as_ref() else {
+            return Err(String::from(
+                "Index an NTFS volume before narrowing duplicate candidates.",
+            ));
+        };
+        Ok(duplicates::scan_candidates(
+            index,
+            min_size_bytes.unwrap_or(duplicates::DEFAULT_MIN_DUPLICATE_BYTES),
+        ))
+    }
+
+    /// Hashes pre-narrowed candidates in a worker thread; reporting only, never deletes.
+    #[tauri::command]
+    async fn hash_duplicate_files(
+        min_size_bytes: Option<u64>,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<duplicates::DuplicateReport, String> {
+        let min_size = min_size_bytes.unwrap_or(duplicates::DEFAULT_MIN_DUPLICATE_BYTES);
+        let candidates = {
+            let index = state
+                .volume_index
+                .lock()
+                .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+            let Some(index) = index.as_ref() else {
+                return Err(String::from(
+                    "Index an NTFS volume before hashing duplicate candidates.",
+                ));
+            };
+            duplicates::collect_candidate_files(index, min_size)
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            duplicates::find_duplicates_in(candidates, min_size)
+        })
+        .await
+        .map_err(|err| format!("Duplicate hashing worker thread panicked: {err}"))
+    }
+
+    #[tauri::command]
+    fn get_cleaner_rules() -> Result<Vec<cleaner::CleanerRuleView>, String> {
+        cleaner::list_rule_views(None, None)
+    }
+
+    #[tauri::command]
+    fn save_cleaner_rule_override(
+        entry: rule_overrides::RuleOverride,
+    ) -> Result<rule_overrides::RuleOverride, String> {
+        rule_overrides::save_override_to(&cleaner::resolve_audit_db_path(None), &entry)
+    }
+
+    #[tauri::command]
+    fn reset_cleaner_rule_override(rule_id: Option<String>) -> Result<usize, String> {
+        rule_overrides::clear_overrides_in(&cleaner::resolve_audit_db_path(None), rule_id.as_deref())
+    }
+
+    #[tauri::command]
+    fn get_layout_status(state: tauri::State<'_, AppState>) -> Result<LayoutStatus, String> {
+        let layout = state
+            .gpu_layout
+            .lock()
+            .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
+        let total_nodes = state
+            .volume_index
+            .lock()
+            .ok()
+            .and_then(|index| index.as_ref().map(|index| index.nodes.len()))
+            .unwrap_or(0);
+        let scratch_bytes = layout_scratch_bytes(total_nodes, total_nodes.saturating_sub(1));
+        let simplified = total_nodes > MAX_LAYOUT_NODES || scratch_bytes > MAX_LAYOUT_SCRATCH_BYTES;
+        Ok(LayoutStatus {
+            layout_revision: layout.revision.value(),
+            total_nodes,
+            emitted_nodes: layout.nodes.len(),
+            scratch_bytes,
+            scratch_budget_bytes: MAX_LAYOUT_SCRATCH_BYTES,
+            node_budget: MAX_LAYOUT_NODES,
+            label_budget_bytes: MAX_VISIBLE_LABEL_BYTES,
+            simplified,
+            flat: simplified,
         })
     }
 
@@ -463,6 +917,7 @@ mod app_runtime {
                 volume_index.take(),
             )
         };
+        let next_revision = expected_revision.next();
 
         let (returned_index, result, gpu_layout) =
             tauri::async_runtime::spawn_blocking(move || {
@@ -483,7 +938,7 @@ mod app_runtime {
             .gpu_layout
             .lock()
             .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
-        if volume_index.is_none() && current_gpu_layout.revision == expected_revision {
+        if volume_index.is_none() && current_gpu_layout.revision.is_current(expected_revision) {
             *volume_index = returned_index;
             if let Some((nodes, node_indices, aggregate_sizes)) = gpu_layout {
                 *current_gpu_layout = GpuLayout {
@@ -491,7 +946,7 @@ mod app_runtime {
                     node_indices: Arc::<[usize]>::from(node_indices),
                     aggregate_sizes: Arc::<[u64]>::from(aggregate_sizes),
                     active_root_id,
-                    revision: expected_revision.wrapping_add(1),
+                    revision: next_revision,
                 };
             }
         }
@@ -509,8 +964,10 @@ mod app_runtime {
                     node_indices: Arc::from([]),
                     aggregate_sizes: Arc::from([]),
                     active_root_id: mft::NTFS_ROOT_FRN as usize,
-                    revision: 0,
+                    revision: LayoutRevision::INITIAL,
                 }),
+                scan_snapshot: Mutex::new(None),
+                scan_diff: Mutex::new(None),
             })
             .invoke_handler(tauri::generate_handler![
                 get_ntfs_volumes,
@@ -526,7 +983,18 @@ mod app_runtime {
                 inspect_gpu_node,
                 open_node_in_explorer,
                 get_audit_history,
-                get_audit_issue_items
+                get_audit_issue_items,
+                search_volume_index,
+                focus_search_result,
+                sync_index_incremental,
+                get_scan_diff,
+                capture_baseline_snapshot,
+                scan_duplicate_candidates,
+                hash_duplicate_files,
+                get_cleaner_rules,
+                save_cleaner_rule_override,
+                reset_cleaner_rule_override,
+                get_layout_status
             ])
             .setup(|app| {
                 if let Some(window) = app.get_webview_window("main") {

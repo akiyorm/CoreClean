@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
 import { GpuNodeRect, SiliconGridRenderer } from "./renderer/silicon_grid";
+import { GPU_DIFF_KIND_NAMES } from "./types/ipc";
 
 interface DirectoryStat {
   path: string;
@@ -27,6 +28,8 @@ interface RuleCleanSummary {
   skipped_locked: number;
   failed: number;
   blocked_safelist: number;
+  identity_verified: number;
+  identity_mismatches: number;
 }
 
 interface CleanCandidateItem {
@@ -46,6 +49,8 @@ interface CleanReport {
   total_skipped_locked: number;
   total_failed: number;
   total_blocked_safelist: number;
+  total_identity_verified: number;
+  total_identity_mismatches: number;
   elapsed_ms: number;
   audit_log_path: string;
   rules: RuleCleanSummary[];
@@ -71,6 +76,8 @@ interface AuditHistoryEntry {
   skipped_locked: number;
   failed: number;
   blocked_safelist: number;
+  identity_verified: number;
+  identity_mismatches: number;
   elapsed_ms: number;
   issue_count: number;
 }
@@ -90,6 +97,174 @@ interface DiskTelemetry {
   changed_items: number;
   io_active: boolean;
   journal_status: string;
+}
+
+interface SearchHit {
+  nodeIndex: number;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  categoryId: number;
+  junk: boolean;
+  reclaimable: boolean;
+  isDirectory: boolean;
+  parentNodeIndex: number;
+}
+
+interface SearchReport {
+  query: string;
+  totalMatches: number;
+  returned: number;
+  truncated: boolean;
+  elapsedMs: number;
+  hits: SearchHit[];
+}
+
+interface SearchFocusResult {
+  nodeIndex: number;
+  path: string;
+  layoutRootId: number;
+  layoutRevision: number;
+}
+
+interface IncrementalSyncReport {
+  applied: boolean;
+  requiresFullRescan: boolean;
+  reason: string;
+  created: number;
+  deleted: number;
+  renamed: number;
+  resized: number;
+  replayedRecords: number;
+  totalFiles: number;
+  totalDirs: number;
+  totalBytes: number;
+  nextUsn: number;
+  layoutRevision: number;
+}
+
+interface ScanDiffEntry {
+  kind: string;
+  kindId: number;
+  nodeIndex: number;
+  path: string;
+  sizeBytes: number;
+  deltaBytes: number;
+}
+
+interface ScanDiff {
+  baselineTotalBytes: number;
+  currentTotalBytes: number;
+  netBytes: number;
+  addedCount: number;
+  removedCount: number;
+  grownCount: number;
+  shrunkCount: number;
+  addedBytes: number;
+  removedBytes: number;
+  grownBytes: number;
+  shrunkBytes: number;
+  entries: ScanDiffEntry[];
+  truncated: boolean;
+  baselineCapturedUnix: number;
+  comparedUnix: number;
+}
+
+interface SnapshotCapture {
+  capturedUnix: number;
+  totalBytes: number;
+  nodeCount: number;
+  volumeSerial: string;
+}
+
+interface DuplicateCandidateReport {
+  minSizeBytes: number;
+  filesConsidered: number;
+  candidateFiles: number;
+  candidateGroups: number;
+  candidateBytes: number;
+  redundantBytes: number;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+interface DuplicateFile {
+  nodeIndex: number;
+  path: string;
+  sizeBytes: number;
+}
+
+interface DuplicateGroup {
+  sha256: string;
+  sizeBytes: number;
+  copies: number;
+  redundantBytes: number;
+  files: DuplicateFile[];
+}
+
+interface DuplicateReport {
+  minSizeBytes: number;
+  candidateFiles: number;
+  hashedFiles: number;
+  hashedBytes: number;
+  skippedUnreadable: number;
+  duplicateGroups: number;
+  duplicateFiles: number;
+  redundantBytes: number;
+  truncated: boolean;
+  elapsedMs: number;
+  groups: DuplicateGroup[];
+}
+
+interface CleanerRuleView {
+  ruleId: string;
+  name: string;
+  category: string;
+  description: string;
+  defaultEnabled: boolean;
+  enabled: boolean;
+  overridden: boolean;
+  targets: string[];
+  include: string[];
+  exclude: string[];
+  minSizeBytes: number | null;
+  maxSizeBytes: number | null;
+  minAgeDays: number | null;
+}
+
+interface RuleOverride {
+  ruleId: string;
+  enabled: boolean | null;
+  include: string[];
+  exclude: string[];
+  minSizeBytes: number | null;
+  maxSizeBytes: number | null;
+  minAgeDays: number | null;
+}
+
+interface LayoutStatus {
+  layoutRevision: number;
+  totalNodes: number;
+  emittedNodes: number;
+  scratchBytes: number;
+  scratchBudgetBytes: number;
+  nodeBudget: number;
+  labelBudgetBytes: number;
+  simplified: boolean;
+  flat: boolean;
+}
+
+const MEBIBYTE = 1024 * 1024;
+
+function formatSignedBytes(bytes: number): string {
+  return `${bytes >= 0 ? "+" : "-"}${formatBytesHuman(Math.abs(bytes))}`;
+}
+
+function diffLabel(diffKind: number, deltaBytes: number): string | null {
+  if (diffKind <= 0 || diffKind >= GPU_DIFF_KIND_NAMES.length) {
+    return null;
+  }
+  return `${GPU_DIFF_KIND_NAMES[diffKind]} ${formatSignedBytes(deltaBytes)}`;
 }
 
 function formatBytesHuman(bytes: number): string {
@@ -151,6 +326,31 @@ class HudController {
   private readonly hoverCalloutNameEl: HTMLElement;
   private readonly hoverCalloutCategoryEl: HTMLElement;
   private readonly hoverCalloutSizeEl: HTMLElement;
+  private readonly searchInputEl: HTMLInputElement;
+  private readonly searchResultsEl: HTMLElement;
+  private readonly searchSummaryEl: HTMLElement;
+  private readonly scanDiffPanelEl: HTMLDetailsElement;
+  private readonly scanDiffMetricsEl: HTMLElement;
+  private readonly scanDiffListEl: HTMLElement;
+  private readonly refreshDiffBtnEl: HTMLButtonElement;
+  private readonly captureBaselineBtnEl: HTMLButtonElement;
+  private readonly dupMinSizeEl: HTMLInputElement;
+  private readonly dupMetricsEl: HTMLElement;
+  private readonly dupListEl: HTMLElement;
+  private readonly dupScanBtnEl: HTMLButtonElement;
+  private readonly dupHashBtnEl: HTMLButtonElement;
+  private readonly dupPanelEl: HTMLDetailsElement;
+  private readonly rulesListEl: HTMLElement;
+  private readonly refreshRulesBtnEl: HTMLButtonElement;
+  private readonly resetRulesBtnEl: HTMLButtonElement;
+  private readonly rulesPanelEl: HTMLDetailsElement;
+  private readonly layoutStatusEl: HTMLElement;
+
+  private searchFocusHandler: ((nodeIndex: number) => Promise<void>) | null = null;
+  private searchDebounceId: number | null = null;
+  private searchRequestToken = 0;
+  private searchHits: SearchHit[] = [];
+  private searchActiveIndex = -1;
 
   private mapUpdateHandler: ((discharge: boolean) => void) | null = null;
   private cameraResetHandler: (() => void) | null = null;
@@ -227,6 +427,25 @@ class HudController {
     const hoverCalloutNameEl = document.getElementById("map-hover-name");
     const hoverCalloutCategoryEl = document.getElementById("map-hover-category");
     const hoverCalloutSizeEl = document.getElementById("map-hover-size");
+    const searchInputEl = document.getElementById("index-search-input");
+    const searchResultsEl = document.getElementById("index-search-results");
+    const searchSummaryEl = document.getElementById("index-search-summary");
+    const scanDiffPanelEl = document.getElementById("scan-diff-panel");
+    const scanDiffMetricsEl = document.getElementById("scan-diff-metrics");
+    const scanDiffListEl = document.getElementById("scan-diff-list");
+    const refreshDiffBtnEl = document.getElementById("btn-refresh-diff");
+    const captureBaselineBtnEl = document.getElementById("btn-capture-baseline");
+    const dupMinSizeEl = document.getElementById("dup-min-size");
+    const dupMetricsEl = document.getElementById("dup-metrics");
+    const dupListEl = document.getElementById("dup-list");
+    const dupScanBtnEl = document.getElementById("btn-dup-scan");
+    const dupHashBtnEl = document.getElementById("btn-dup-hash");
+    const dupPanelEl = document.getElementById("duplicate-panel");
+    const rulesListEl = document.getElementById("cleaner-rules-list");
+    const refreshRulesBtnEl = document.getElementById("btn-refresh-rules");
+    const resetRulesBtnEl = document.getElementById("btn-reset-rules");
+    const rulesPanelEl = document.getElementById("cleaner-rules-panel");
+    const layoutStatusEl = document.getElementById("layout-status");
     const auditToggleBtn = document.getElementById("btn-audit-toggle");
     const minimizeWindowBtn = document.getElementById("btn-window-minimize");
     const maximizeWindowBtn = document.getElementById("btn-window-maximize");
@@ -281,7 +500,26 @@ class HudController {
       !hoverCalloutEl ||
       !hoverCalloutNameEl ||
       !hoverCalloutCategoryEl ||
-      !hoverCalloutSizeEl
+      !hoverCalloutSizeEl ||
+      !(searchInputEl instanceof HTMLInputElement) ||
+      !searchResultsEl ||
+      !searchSummaryEl ||
+      !(scanDiffPanelEl instanceof HTMLDetailsElement) ||
+      !scanDiffMetricsEl ||
+      !scanDiffListEl ||
+      !(refreshDiffBtnEl instanceof HTMLButtonElement) ||
+      !(captureBaselineBtnEl instanceof HTMLButtonElement) ||
+      !(dupMinSizeEl instanceof HTMLInputElement) ||
+      !dupMetricsEl ||
+      !dupListEl ||
+      !(dupScanBtnEl instanceof HTMLButtonElement) ||
+      !(dupHashBtnEl instanceof HTMLButtonElement) ||
+      !(dupPanelEl instanceof HTMLDetailsElement) ||
+      !rulesListEl ||
+      !(refreshRulesBtnEl instanceof HTMLButtonElement) ||
+      !(resetRulesBtnEl instanceof HTMLButtonElement) ||
+      !(rulesPanelEl instanceof HTMLDetailsElement) ||
+      !layoutStatusEl
     ) {
       throw new Error("Required HUD or Cleaner Drawer elements were not found in DOM.");
     }
@@ -331,6 +569,25 @@ class HudController {
     this.hoverCalloutNameEl = hoverCalloutNameEl;
     this.hoverCalloutCategoryEl = hoverCalloutCategoryEl;
     this.hoverCalloutSizeEl = hoverCalloutSizeEl;
+    this.searchInputEl = searchInputEl;
+    this.searchResultsEl = searchResultsEl;
+    this.searchSummaryEl = searchSummaryEl;
+    this.scanDiffPanelEl = scanDiffPanelEl;
+    this.scanDiffMetricsEl = scanDiffMetricsEl;
+    this.scanDiffListEl = scanDiffListEl;
+    this.refreshDiffBtnEl = refreshDiffBtnEl;
+    this.captureBaselineBtnEl = captureBaselineBtnEl;
+    this.dupMinSizeEl = dupMinSizeEl;
+    this.dupMetricsEl = dupMetricsEl;
+    this.dupListEl = dupListEl;
+    this.dupScanBtnEl = dupScanBtnEl;
+    this.dupHashBtnEl = dupHashBtnEl;
+    this.dupPanelEl = dupPanelEl;
+    this.rulesListEl = rulesListEl;
+    this.refreshRulesBtnEl = refreshRulesBtnEl;
+    this.resetRulesBtnEl = resetRulesBtnEl;
+    this.rulesPanelEl = rulesPanelEl;
+    this.layoutStatusEl = layoutStatusEl;
     this.contextMenuButtons = Array.from(
       this.contextMenuEl.querySelectorAll<HTMLButtonElement>("[data-context-action]")
     );
@@ -352,7 +609,64 @@ class HudController {
       this.auditPanelEl.open = true;
       if (!this.drawerEl.hidden) {
         void this.refreshAuditHistory();
+        void this.refreshScanDiff();
       }
+    });
+
+    this.searchInputEl.addEventListener("input", () => this.scheduleSearch());
+    this.searchInputEl.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown") {
+        this.moveSearchSelection(1);
+        event.preventDefault();
+      } else if (event.key === "ArrowUp") {
+        this.moveSearchSelection(-1);
+        event.preventDefault();
+      } else if (event.key === "Enter") {
+        void this.activateSearchHit(this.searchActiveIndex >= 0 ? this.searchActiveIndex : 0);
+        event.preventDefault();
+      } else if (event.key === "Escape") {
+        this.clearSearchResults();
+        this.searchInputEl.blur();
+        event.preventDefault();
+      }
+    });
+    this.searchInputEl.addEventListener("focus", () => {
+      if (this.searchHits.length > 0) {
+        this.searchResultsEl.hidden = false;
+      }
+    });
+    this.refreshDiffBtnEl.addEventListener("click", () => {
+      void this.refreshScanDiff();
+    });
+    this.captureBaselineBtnEl.addEventListener("click", () => {
+      void this.captureBaseline();
+    });
+    this.scanDiffPanelEl.addEventListener("toggle", () => {
+      if (this.scanDiffPanelEl.open) {
+        void this.refreshScanDiff();
+      }
+    });
+    this.dupPanelEl.addEventListener("toggle", () => {
+      if (this.dupPanelEl.open) {
+        void this.scanDuplicates();
+      }
+    });
+    this.dupScanBtnEl.addEventListener("click", () => {
+      void this.scanDuplicates();
+    });
+    this.dupHashBtnEl.addEventListener("click", () => {
+      void this.hashDuplicates();
+    });
+    this.rulesPanelEl.addEventListener("toggle", () => {
+      if (this.rulesPanelEl.open) {
+        void this.refreshCleanerRules();
+      }
+    });
+    this.refreshRulesBtnEl.addEventListener("click", () => {
+      void this.refreshCleanerRules();
+    });
+    this.resetRulesBtnEl.addEventListener("click", () => {
+      void this.resetRuleOverride(null);
     });
     const windowHandle = getCurrentWindow();
     minimizeWindowBtn.addEventListener("click", () => {
@@ -376,8 +690,16 @@ class HudController {
       });
     }
     document.addEventListener("pointerdown", (event) => {
-      if (!this.contextMenuEl.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (!this.contextMenuEl.contains(target)) {
         this.closeContextMenu();
+      }
+      if (
+        target !== this.searchInputEl &&
+        !this.searchResultsEl.contains(target) &&
+        !this.searchSummaryEl.contains(target)
+      ) {
+        this.closeSearchResults();
       }
     });
     document.addEventListener("keydown", (event) => {
@@ -561,11 +883,14 @@ class HudController {
       return;
     }
 
-    const key = `${node.nodeIndex}:${node.name}:${node.sizeBytes}:${node.category}`;
+    const key = `${node.nodeIndex}:${node.name}:${node.sizeBytes}:${node.category}:${node.diffKind}:${node.deltaBytes}`;
     if (this.hoverCalloutKey !== key) {
       this.hoverCalloutNameEl.textContent = node.name || node.path;
       this.hoverCalloutCategoryEl.textContent = node.category;
-      this.hoverCalloutSizeEl.textContent = formatBytesHuman(node.sizeBytes);
+      const diffText = diffLabel(node.diffKind, node.deltaBytes);
+      this.hoverCalloutSizeEl.textContent = diffText
+        ? `${formatBytesHuman(node.sizeBytes)} · ${diffText}`
+        : formatBytesHuman(node.sizeBytes);
       this.hoverCalloutKey = key;
     }
     this.hoverCalloutEl.hidden = false;
@@ -822,11 +1147,13 @@ class HudController {
   ): void {
     this.selectedNodeTitleEl.textContent = "Selected node";
     this.selectedNodePathEl.textContent = inspection.path;
+    const diffText = diffLabel(node.diffKind, node.deltaBytes);
     this.selectedNodeDetailsEl.textContent = [
       `Size: ${formatBytesHuman(inspection.size_bytes)}`,
       `Category: ${inspection.category}`,
       `Junk: ${inspection.junk ? "Yes" : "No"}`,
       `Reclaimable: ${inspection.reclaimable ? "Yes" : "No"}`,
+      ...(diffText ? [`Snapshot: ${diffText}`] : []),
     ].join(" · ");
     this.openFolderBtnEl.disabled = !node.isDirectory;
     this.openExplorerBtnEl.disabled = false;
@@ -845,6 +1172,8 @@ class HudController {
     const reclaimable = formatBytesHuman(this.lastDryRunReport.total_bytes_targeted);
     this.confirmCleanSummaryEl.textContent =
       `This will attempt to remove ${files} files (${reclaimable}). ` +
+      "Every target is re-verified against its scanned volume serial and NTFS file identity first; " +
+      "any target whose identity changed is skipped and recorded. " +
       "Locked and process-guarded items will be skipped and recorded.";
     this.confirmCleanPanelEl.hidden = false;
   }
@@ -880,7 +1209,8 @@ class HudController {
         outcome.className = "audit-outcome";
         outcome.textContent =
           `${entry.skipped_locked} locked/process guarded · ${entry.failed} failed · ` +
-          `${entry.blocked_safelist} safelist blocked`;
+          `${entry.blocked_safelist} safelist blocked · ` +
+          `${entry.identity_verified} identity verified · ${entry.identity_mismatches} identity rejected`;
         const issues = document.createElement("div");
         issues.className = "audit-issue-list";
         if (entry.issue_count > 0) {
@@ -972,6 +1302,10 @@ class HudController {
       this.setScanBaselineReady(true);
       this.rootPathHandler?.(summary.volume);
       this.setReclaimableTotal(null);
+      this.clearSearchResults();
+      void this.refreshScanDiff();
+      void this.refreshLayoutStatus();
+      void this.refreshCleanerRules();
       this.mapUpdateHandler?.(false);
       const formattedSize = formatBytesHuman(summary.total_bytes);
       this.setStatus(
@@ -1039,7 +1373,8 @@ class HudController {
         );
       } else {
         this.setStatus(
-          `Cleaned ${formatBytesHuman(report.total_bytes_freed)} (${report.total_skipped_locked} locked/process guarded, ${report.total_failed} failed)`,
+          `Cleaned ${formatBytesHuman(report.total_bytes_freed)} (${report.total_skipped_locked} locked/process guarded, ` +
+            `${report.total_failed} failed, ${report.total_identity_mismatches} identity rejected)`,
           true
         );
       }
@@ -1057,6 +1392,622 @@ class HudController {
     }
   }
 
+  public setSearchFocusHandler(handler: (nodeIndex: number) => Promise<void>): void {
+    this.searchFocusHandler = handler;
+  }
+
+  public isScanBaselineReady(): boolean {
+    return this.scanBaselineReady;
+  }
+
+  private scheduleSearch(): void {
+    if (this.searchDebounceId !== null) {
+      window.clearTimeout(this.searchDebounceId);
+      this.searchDebounceId = null;
+    }
+    const query = this.searchInputEl.value.trim();
+    if (query.length === 0) {
+      this.clearSearchResults();
+      return;
+    }
+    this.searchDebounceId = window.setTimeout(() => {
+      this.searchDebounceId = null;
+      void this.runSearch(query);
+    }, 140);
+  }
+
+  private async runSearch(query: string): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    const token = ++this.searchRequestToken;
+    try {
+      const report = await invoke<SearchReport>("search_volume_index", { query, limit: 40 });
+      if (token !== this.searchRequestToken) {
+        return;
+      }
+      this.renderSearchResults(report);
+    } catch (error) {
+      if (token !== this.searchRequestToken) {
+        return;
+      }
+      this.clearSearchResults();
+      this.setStatus(`Index search unavailable: ${String(error)}`, false);
+    }
+  }
+
+  private renderSearchResults(report: SearchReport): void {
+    this.searchHits = report.hits;
+    this.searchActiveIndex = report.hits.length > 0 ? 0 : -1;
+    const fragment = document.createDocumentFragment();
+    if (report.hits.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "search-empty";
+      empty.textContent = "No indexed entry matches this query.";
+      fragment.appendChild(empty);
+    }
+    report.hits.forEach((hit, index) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "search-result";
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(index === this.searchActiveIndex));
+      const name = document.createElement("span");
+      name.className = "search-result-name";
+      name.textContent = `${hit.isDirectory ? "▸ " : ""}${hit.name}`;
+      const size = document.createElement("span");
+      size.className = "search-result-size";
+      size.textContent = formatBytesHuman(hit.sizeBytes);
+      const path = document.createElement("span");
+      path.className = "search-result-path";
+      path.textContent = hit.path;
+      row.append(name, size, path);
+      row.addEventListener("click", () => {
+        void this.activateSearchHit(index);
+      });
+      fragment.appendChild(row);
+    });
+    this.searchResultsEl.replaceChildren(fragment);
+    this.searchResultsEl.hidden = false;
+    this.searchSummaryEl.hidden = false;
+    this.searchSummaryEl.textContent = report.truncated
+      ? `${report.returned} of ${report.totalMatches.toLocaleString("en-US")} matches · ${report.elapsedMs} ms`
+      : `${report.totalMatches.toLocaleString("en-US")} matches · ${report.elapsedMs} ms`;
+  }
+
+  private async activateSearchHit(index: number): Promise<void> {
+    const hit = this.searchHits[index];
+    if (!hit) {
+      return;
+    }
+    this.closeSearchResults();
+    this.searchInputEl.value = hit.name;
+    await this.searchFocusHandler?.(hit.nodeIndex);
+  }
+
+  private clearSearchResults(): void {
+    this.searchRequestToken += 1;
+    this.searchHits = [];
+    this.searchActiveIndex = -1;
+    this.searchResultsEl.hidden = true;
+    this.searchResultsEl.replaceChildren();
+    this.searchSummaryEl.hidden = true;
+  }
+
+  private closeSearchResults(): void {
+    this.searchResultsEl.hidden = true;
+    this.searchActiveIndex = -1;
+  }
+
+  private moveSearchSelection(delta: number): void {
+    if (this.searchHits.length === 0) {
+      return;
+    }
+    const count = this.searchHits.length;
+    const next = ((this.searchActiveIndex + delta) % count + count) % count;
+    this.searchActiveIndex = next;
+    const rows = Array.from(this.searchResultsEl.querySelectorAll(".search-result"));
+    rows.forEach((row, index) => {
+      row.setAttribute("aria-selected", String(index === next));
+    });
+  }
+
+  public async refreshScanDiff(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    this.refreshDiffBtnEl.disabled = true;
+    try {
+      const diff = await invoke<ScanDiff | null>("get_scan_diff");
+      this.renderScanDiff(diff);
+    } catch (error) {
+      const message = document.createElement("p");
+      message.className = "diff-empty";
+      message.textContent = `Scan comparison unavailable: ${String(error)}`;
+      this.scanDiffMetricsEl.replaceChildren();
+      this.scanDiffListEl.replaceChildren(message);
+    } finally {
+      this.refreshDiffBtnEl.disabled = false;
+    }
+  }
+
+  private renderScanDiff(diff: ScanDiff | null): void {
+    if (!diff) {
+      this.scanDiffMetricsEl.replaceChildren();
+      const empty = document.createElement("p");
+      empty.className = "diff-empty";
+      empty.textContent =
+        "Scan the volume again, or capture a baseline, to compare two verified snapshots.";
+      this.scanDiffListEl.replaceChildren(empty);
+      return;
+    }
+
+    const cells: Array<[string, string]> = [
+      [
+        "Added / Removed",
+        `${diff.addedCount.toLocaleString("en-US")} / ${diff.removedCount.toLocaleString("en-US")}`,
+      ],
+      [
+        "Grown / Shrunk",
+        `${diff.grownCount.toLocaleString("en-US")} / ${diff.shrunkCount.toLocaleString("en-US")}`,
+      ],
+      [
+        "Added / Removed Size",
+        `${formatBytesHuman(diff.addedBytes)} / ${formatBytesHuman(diff.removedBytes)}`,
+      ],
+      ["Net Change", formatSignedBytes(diff.netBytes)],
+    ];
+    const metricsFrag = document.createDocumentFragment();
+    for (const [label, value] of cells) {
+      const cell = document.createElement("div");
+      cell.className = "metric-cell";
+      const labelEl = document.createElement("span");
+      labelEl.className = "metric-label";
+      labelEl.textContent = label;
+      const valueEl = document.createElement("span");
+      valueEl.className = "metric-value";
+      valueEl.textContent = value;
+      cell.append(labelEl, valueEl);
+      metricsFrag.appendChild(cell);
+    }
+    this.scanDiffMetricsEl.replaceChildren(metricsFrag);
+
+    const listFrag = document.createDocumentFragment();
+    if (diff.entries.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "diff-empty";
+      empty.textContent = "No differences between the baseline snapshot and the current index.";
+      listFrag.appendChild(empty);
+    }
+    for (const entry of diff.entries) {
+      const row = document.createElement("div");
+      row.className = "diff-row";
+      const kind = document.createElement("span");
+      kind.className = `diff-kind diff-kind-${entry.kind.toLowerCase()}`;
+      kind.textContent = entry.kind;
+      const path = document.createElement("span");
+      path.className = "diff-path";
+      path.textContent = entry.path;
+      path.title = entry.path;
+      const delta = document.createElement("span");
+      delta.className = "diff-delta";
+      delta.textContent = formatSignedBytes(entry.deltaBytes);
+      row.append(kind, path, delta);
+      listFrag.appendChild(row);
+    }
+    if (diff.truncated) {
+      const more = document.createElement("p");
+      more.className = "diff-empty";
+      more.textContent = "Larger change sets are summarized by the counters above.";
+      listFrag.appendChild(more);
+    }
+    this.scanDiffListEl.replaceChildren(listFrag);
+  }
+
+  private async captureBaseline(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    this.captureBaselineBtnEl.disabled = true;
+    try {
+      const capture = await invoke<SnapshotCapture>("capture_baseline_snapshot");
+      this.setStatus(
+        `Baseline captured (${capture.nodeCount.toLocaleString("en-US")} entries, ` +
+          `${formatBytesHuman(capture.totalBytes)}, volume ${capture.volumeSerial}).`,
+        true
+      );
+      await this.refreshScanDiff();
+    } catch (error) {
+      this.setStatus(`Could not capture a baseline snapshot: ${String(error)}`, false);
+    } finally {
+      this.captureBaselineBtnEl.disabled = false;
+    }
+  }
+
+  public applyIncrementalReport(report: IncrementalSyncReport): void {
+    if (report.requiresFullRescan) {
+      this.scanBaselineReady = false;
+      this.mapOutdatedBtnEl.hidden = false;
+      this.mapOutdatedBtnEl.textContent = "Full Rescan Required";
+      this.setStatus(`Incremental update unavailable: ${report.reason} Run a full rescan.`, false);
+      return;
+    }
+    if (!report.applied) {
+      return;
+    }
+    const changed = report.created + report.deleted + report.renamed + report.resized;
+    if (changed === 0) {
+      return;
+    }
+    this.setStatus(
+      `USN Journal: ${changed.toLocaleString("en-US")} index changes ` +
+        `(${report.created} created, ${report.deleted} deleted, ${report.renamed} renamed, ` +
+        `${report.resized} resized)`,
+      true
+    );
+    this.mapUpdateHandler?.(false);
+    void this.refreshScanDiff();
+  }
+
+  private renderMetricCells(container: HTMLElement, cells: Array<[string, string]>): void {
+    const fragment = document.createDocumentFragment();
+    for (const [label, value] of cells) {
+      const cell = document.createElement("div");
+      cell.className = "metric-cell";
+      const labelEl = document.createElement("span");
+      labelEl.className = "metric-label";
+      labelEl.textContent = label;
+      const valueEl = document.createElement("span");
+      valueEl.className = "metric-value";
+      valueEl.textContent = value;
+      cell.append(labelEl, valueEl);
+      fragment.appendChild(cell);
+    }
+    container.replaceChildren(fragment);
+  }
+
+  private duplicateMinSizeBytes(): number {
+    const raw = Number(this.dupMinSizeEl.value);
+    const megabytes = Number.isFinite(raw) && raw >= 1 ? Math.min(Math.floor(raw), 4096) : 1;
+    return megabytes * MEBIBYTE;
+  }
+
+  public async scanDuplicates(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    this.dupScanBtnEl.disabled = true;
+    try {
+      const report = await invoke<DuplicateCandidateReport>("scan_duplicate_candidates", {
+        minSizeBytes: this.duplicateMinSizeBytes(),
+      });
+      this.renderDuplicateCandidates(report);
+    } catch (error) {
+      this.renderMetricCells(this.dupMetricsEl, []);
+      const message = document.createElement("p");
+      message.className = "diff-empty";
+      message.textContent = `Duplicate candidates unavailable: ${String(error)}`;
+      this.dupListEl.replaceChildren(message);
+    } finally {
+      this.dupScanBtnEl.disabled = false;
+    }
+  }
+
+  public async hashDuplicates(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    this.dupHashBtnEl.disabled = true;
+    const previousLabel = this.dupHashBtnEl.textContent ?? "Hash & Report";
+    this.dupHashBtnEl.textContent = "Hashing...";
+    this.setStatus(
+      "Hashing duplicate candidates — file contents are read only, nothing is deleted.",
+      true
+    );
+    try {
+      const report = await invoke<DuplicateReport>("hash_duplicate_files", {
+        minSizeBytes: this.duplicateMinSizeBytes(),
+      });
+      this.renderDuplicateReport(report);
+      this.setStatus(
+        `Duplicate report ready: ${report.duplicateGroups.toLocaleString("en-US")} groups, ` +
+          `${formatBytesHuman(report.redundantBytes)} redundant. Report only.`,
+        true
+      );
+    } catch (error) {
+      this.setStatus(`Duplicate hashing failed: ${String(error)}`, false);
+    } finally {
+      this.dupHashBtnEl.disabled = false;
+      this.dupHashBtnEl.textContent = previousLabel;
+    }
+  }
+
+  private renderDuplicateCandidates(report: DuplicateCandidateReport): void {
+    this.renderMetricCells(this.dupMetricsEl, [
+      ["Minimum Size", formatBytesHuman(report.minSizeBytes)],
+      ["Files Considered", report.filesConsidered.toLocaleString("en-US")],
+      ["Candidate Files", report.candidateFiles.toLocaleString("en-US")],
+      ["Candidate Groups", report.candidateGroups.toLocaleString("en-US")],
+      ["Candidate Bytes", formatBytesHuman(report.candidateBytes)],
+      ["Redundant Upper Bound", formatBytesHuman(report.redundantBytes)],
+      ["Narrowing Time", `${report.elapsedMs} ms`],
+    ]);
+    const note = document.createElement("p");
+    note.className = "diff-empty";
+    note.textContent =
+      report.candidateGroups === 0
+        ? "No size-and-attribute duplicate candidates at this minimum size."
+        : `${report.candidateGroups.toLocaleString("en-US")} candidate groups found by size and attributes. ` +
+          "Start hashing to confirm byte-identical files.";
+    if (report.truncated) {
+      note.textContent += " The candidate list reached its memory bound.";
+    }
+    this.dupListEl.replaceChildren(note);
+  }
+
+  private renderDuplicateReport(report: DuplicateReport): void {
+    this.renderMetricCells(this.dupMetricsEl, [
+      [
+        "Hashed Files",
+        `${report.hashedFiles.toLocaleString("en-US")} (${formatBytesHuman(report.hashedBytes)})`,
+      ],
+      ["Duplicate Groups", report.duplicateGroups.toLocaleString("en-US")],
+      ["Duplicate Files", report.duplicateFiles.toLocaleString("en-US")],
+      ["Redundant Size", formatBytesHuman(report.redundantBytes)],
+      ["Unreadable Skipped", report.skippedUnreadable.toLocaleString("en-US")],
+      ["Hashing Time", `${report.elapsedMs} ms`],
+    ]);
+
+    const fragment = document.createDocumentFragment();
+    if (report.groups.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "diff-empty";
+      empty.textContent = "Every hashed candidate is unique.";
+      fragment.appendChild(empty);
+    }
+    for (const group of report.groups) {
+      const card = document.createElement("div");
+      card.className = "dup-group";
+      const head = document.createElement("div");
+      head.className = "dup-group-head";
+      const title = document.createElement("span");
+      title.className = "dup-group-title";
+      title.textContent =
+        `${group.copies} copies · ${formatBytesHuman(group.sizeBytes)} each · ` +
+        `${formatBytesHuman(group.redundantBytes)} redundant`;
+      const hash = document.createElement("span");
+      hash.className = "dup-group-hash";
+      hash.textContent = `${group.sha256.slice(0, 16)}…`;
+      hash.title = group.sha256;
+      head.append(title, hash);
+
+      const files = document.createElement("div");
+      files.className = "dup-group-files";
+      for (const file of group.files) {
+        const row = document.createElement("span");
+        row.className = "dup-file-path";
+        row.textContent = file.path;
+        row.title = file.path;
+        files.appendChild(row);
+      }
+      card.append(head, files);
+      fragment.appendChild(card);
+    }
+    if (report.truncated) {
+      const more = document.createElement("p");
+      more.className = "diff-empty";
+      more.textContent = "Hashing stopped at the configured file or byte limit; run again with a smaller scope.";
+      fragment.appendChild(more);
+    }
+    this.dupListEl.replaceChildren(fragment);
+  }
+
+  public async refreshCleanerRules(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    try {
+      const rules = await invoke<CleanerRuleView[]>("get_cleaner_rules");
+      this.renderCleanerRules(rules);
+    } catch (error) {
+      const message = document.createElement("p");
+      message.className = "diff-empty";
+      message.textContent = `Cleaner rules unavailable: ${String(error)}`;
+      this.rulesListEl.replaceChildren(message);
+    }
+  }
+
+  private renderCleanerRules(rules: CleanerRuleView[]): void {
+    const fragment = document.createDocumentFragment();
+    for (const rule of rules) {
+      fragment.appendChild(this.createRuleCard(rule));
+    }
+    this.rulesListEl.replaceChildren(fragment);
+  }
+
+  private createRuleCard(rule: CleanerRuleView): HTMLElement {
+    const card = document.createElement("section");
+    card.className = "rule-card";
+    card.dataset.ruleId = rule.ruleId;
+
+    const head = document.createElement("div");
+    head.className = "rule-head";
+    const enableLabel = document.createElement("label");
+    enableLabel.className = "rule-enable";
+    const enableInput = document.createElement("input");
+    enableInput.type = "checkbox";
+    enableInput.checked = rule.enabled;
+    enableInput.dataset.role = "enabled";
+    const name = document.createElement("span");
+    name.className = "rule-name";
+    name.textContent = rule.name;
+    enableLabel.append(enableInput, name);
+
+    const meta = document.createElement("span");
+    meta.className = "rule-meta";
+    meta.title = rule.description;
+    meta.textContent =
+      `${rule.category} · ${rule.targets.length} target${rule.targets.length === 1 ? "" : "s"}` +
+      (rule.overridden ? " · overridden" : "");
+    head.append(enableLabel, meta);
+
+    const grid = document.createElement("div");
+    grid.className = "rule-grid";
+    grid.append(
+      this.createRuleTextarea("Include paths (one per line)", "include", rule.include.join("\n")),
+      this.createRuleTextarea("Exclude paths (one per line)", "exclude", rule.exclude.join("\n")),
+      this.createRuleNumber("Min size (MB)", "minSize", rule.minSizeBytes),
+      this.createRuleNumber("Max size (MB)", "maxSize", rule.maxSizeBytes),
+      this.createRuleNumber("Min age (days)", "minAge", rule.minAgeDays)
+    );
+
+    const actions = document.createElement("div");
+    actions.className = "rule-actions";
+    const save = document.createElement("button");
+    save.type = "button";
+    save.className = "hud-btn";
+    save.textContent = "Save Scope";
+    save.addEventListener("click", () => {
+      void this.saveRuleOverride(rule, card);
+    });
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "hud-btn";
+    reset.textContent = "Reset";
+    reset.addEventListener("click", () => {
+      void this.resetRuleOverride(rule.ruleId);
+    });
+    const state = document.createElement("span");
+    state.className = "rule-state";
+    actions.append(save, reset, state);
+
+    card.append(head, grid, actions);
+    return card;
+  }
+
+  private createRuleTextarea(labelText: string, role: string, value: string): HTMLElement {
+    const label = document.createElement("label");
+    label.className = "rule-field";
+    const caption = document.createElement("span");
+    caption.textContent = labelText;
+    const textarea = document.createElement("textarea");
+    textarea.rows = 2;
+    textarea.className = "rule-textarea";
+    textarea.dataset.role = role;
+    textarea.spellcheck = false;
+    textarea.value = value;
+    label.append(caption, textarea);
+    return label;
+  }
+
+  private createRuleNumber(labelText: string, role: string, value: number | null): HTMLElement {
+    const label = document.createElement("label");
+    label.className = "rule-field";
+    const caption = document.createElement("span");
+    caption.textContent = labelText;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = "0";
+    input.step = "1";
+    input.className = "rule-input";
+    input.dataset.role = role;
+    if (value !== null) {
+      input.value = role === "minAge" ? String(value) : String(Math.round((value / MEBIBYTE) * 100) / 100);
+    }
+    label.append(caption, input);
+    return label;
+  }
+
+  private ruleNumberValue(card: HTMLElement, role: string, perMebibyte: boolean): number | null {
+    const input = card.querySelector<HTMLInputElement>(`[data-role="${role}"]`);
+    if (!input) {
+      return null;
+    }
+    const raw = Number(input.value);
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return null;
+    }
+    return perMebibyte ? Math.round(raw * MEBIBYTE) : Math.round(raw);
+  }
+
+  private async saveRuleOverride(rule: CleanerRuleView, card: HTMLElement): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    const splitLines = (raw: string): string[] =>
+      raw
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    const enabledInput = card.querySelector<HTMLInputElement>('[data-role="enabled"]');
+    const entry: RuleOverride = {
+      ruleId: rule.ruleId,
+      enabled: enabledInput ? enabledInput.checked : rule.enabled,
+      include: splitLines(card.querySelector<HTMLTextAreaElement>('[data-role="include"]')?.value ?? ""),
+      exclude: splitLines(card.querySelector<HTMLTextAreaElement>('[data-role="exclude"]')?.value ?? ""),
+      minSizeBytes: this.ruleNumberValue(card, "minSize", true),
+      maxSizeBytes: this.ruleNumberValue(card, "maxSize", true),
+      minAgeDays: this.ruleNumberValue(card, "minAge", false),
+    };
+    const state = card.querySelector<HTMLElement>(".rule-state");
+    try {
+      await invoke<RuleOverride>("save_cleaner_rule_override", { entry });
+      if (state) {
+        state.textContent = "Saved";
+      }
+      this.setStatus(`Scope saved for ${rule.name}.`, true);
+      await this.refreshCleanerRules();
+    } catch (error) {
+      if (state) {
+        state.textContent = `Rejected: ${String(error)}`;
+      }
+      this.setStatus(`Could not save the scope for ${rule.name}.`, false);
+    }
+  }
+
+  private async resetRuleOverride(ruleId: string | null): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    try {
+      const removed = await invoke<number>("reset_cleaner_rule_override", { ruleId });
+      this.setStatus(
+        removed > 0
+          ? `Reset ${removed} rule override${removed === 1 ? "" : "s"}.`
+          : "No rule override was stored.",
+        true
+      );
+      await this.refreshCleanerRules();
+    } catch (error) {
+      this.setStatus(`Could not reset the rule override: ${String(error)}`, false);
+    }
+  }
+
+  public async refreshLayoutStatus(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    try {
+      const status = await invoke<LayoutStatus>("get_layout_status");
+      if (status.totalNodes === 0) {
+        this.layoutStatusEl.hidden = true;
+        return;
+      }
+      const scratchMb = (status.scratchBytes / MEBIBYTE).toFixed(1);
+      const budgetMb = (status.scratchBudgetBytes / MEBIBYTE).toFixed(0);
+      this.layoutStatusEl.hidden = false;
+      this.layoutStatusEl.textContent = status.simplified
+        ? `Layout: simplified · ${status.emittedNodes.toLocaleString("en-US")} blocks · ${scratchMb}/${budgetMb} MB scratch`
+        : `Layout: ${status.emittedNodes.toLocaleString("en-US")} blocks · ${scratchMb}/${budgetMb} MB scratch`;
+      this.layoutStatusEl.title =
+        `Node budget ${status.nodeBudget.toLocaleString("en-US")}, ` +
+        `label budget ${(status.labelBudgetBytes / MEBIBYTE).toFixed(0)} MB, ` +
+        `revision ${status.layoutRevision}`;
+    } catch {
+      this.layoutStatusEl.hidden = true;
+    }
+  }
+
   private renderCleanReport(report: CleanReport): void {
     const metricsFrag = document.createDocumentFragment();
     const cells: Array<[string, string]> = [
@@ -1071,6 +2022,10 @@ class HudController {
       [
         "Locked / Failed / Blocked",
         `${report.total_skipped_locked} / ${report.total_failed} / ${report.total_blocked_safelist}`,
+      ],
+      [
+        "Identity Verified / Rejected",
+        `${report.total_identity_verified.toLocaleString("en-US")} / ${report.total_identity_mismatches.toLocaleString("en-US")}`,
       ],
     ];
 
@@ -1104,7 +2059,8 @@ class HudController {
       metaEl.className = "rule-meta";
       metaEl.textContent =
         `${rule.matched_files.toLocaleString("en-US")} files · ${rule.skipped_locked} locked/process guarded · ` +
-        `${rule.failed} failed · ${rule.blocked_safelist} safelist blocked`;
+        `${rule.failed} failed · ${rule.blocked_safelist} safelist blocked · ` +
+        `${rule.identity_verified} identity verified · ${rule.identity_mismatches} identity rejected`;
 
       info.append(nameEl, metaEl);
 
@@ -1119,7 +2075,8 @@ class HudController {
     if (report.issue_items.length > 0) {
       const heading = document.createElement("h3");
       heading.className = "issue-heading";
-      heading.textContent = "Locked, process-guarded, and failed items";
+      heading.textContent =
+        "Locked, process-guarded, identity-rejected, and failed items";
       rulesFrag.appendChild(heading);
       for (const item of report.issue_items.slice(0, 40)) {
         const row = document.createElement("div");
@@ -1191,9 +2148,10 @@ function bootstrap(): void {
     onNodeHover: (node, clientX, clientY) => {
       hud.showHoverCallout(node, clientX, clientY);
     },
-    onNodeSelect: (node) => {
+    onNodeSelect: (node, clientX) => {
       const inspection = hud.inspectNode(node);
-      if (node && inspection?.is_directory) {
+      // Programmatic focuses (search) report negative coordinates: keep the same die.
+      if (node && clientX >= 0 && inspection?.is_directory) {
         renderer.drillInto(node, inspection.path);
       }
     },
@@ -1233,6 +2191,17 @@ function bootstrap(): void {
     }
   );
 
+  hud.setSearchFocusHandler(async (nodeIndex) => {
+    try {
+      const focus = await invoke<SearchFocusResult>("focus_search_result", { nodeIndex });
+      renderer.requestFocusNode(focus.nodeIndex);
+      renderer.refreshGpuNodes();
+      hud.setStatus(`Focused ${focus.path}`, true);
+    } catch (error) {
+      hud.setStatus(`Could not focus the search result: ${String(error)}`, false);
+    }
+  });
+
   renderer.start();
   void hydrateVolumes(hud);
   let telemetryPollBusy = false;
@@ -1251,9 +2220,24 @@ function bootstrap(): void {
     }
   }, 1500);
 
+  let incrementalBusy = false;
+  const incrementalPollId = window.setInterval(() => {
+    if (incrementalBusy || !("__TAURI_INTERNALS__" in window) || !hud.isScanBaselineReady()) {
+      return;
+    }
+    incrementalBusy = true;
+    void invoke<IncrementalSyncReport>("sync_index_incremental")
+      .then((report) => hud.applyIncrementalReport(report))
+      .catch((error: unknown) => console.warn("Incremental index sync failed:", error))
+      .finally(() => {
+        incrementalBusy = false;
+      });
+  }, 5000);
+
   window.addEventListener("beforeunload", () => {
     renderer.dispose();
     window.clearInterval(telemetryPollId);
+    window.clearInterval(incrementalPollId);
   });
 }
 

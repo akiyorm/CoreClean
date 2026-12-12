@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   GPU_NODE_FLOATS,
+  isStaleLayoutRevision,
+  parseGpuNodeLabel,
   validateGpuNodeMetadataBuffers,
   wrapGpuNodeBuffer,
 } from "../types/ipc";
-import type { GpuNodeMetadataBuffers } from "../types/ipc";
+import type { GpuNodeMetadata, GpuNodeMetadataBuffers } from "../types/ipc";
 
 const BACKGROUND_VERTEX_SHADER_SOURCE = `#version 300 es
 precision highp float;
@@ -575,6 +577,7 @@ export interface SiliconRendererOptions {
   labelCanvas: HTMLCanvasElement;
   onStatusChange: (text: string, healthy: boolean) => void;
   onNodeHover: (node: GpuNodeRect | null, clientX: number, clientY: number) => void;
+  /** `clientX`/`clientY` are negative when the selection is programmatic (e.g. search focus). */
   onNodeSelect: (node: GpuNodeRect | null, clientX: number, clientY: number) => void;
   onNodeContextMenu: (node: GpuNodeRect | null, clientX: number, clientY: number) => void;
   onPathChange: (path: string, depth: number) => void;
@@ -596,23 +599,11 @@ export interface GpuNodeRect {
   category: string;
   junk: boolean;
   reclaimable: boolean;
-  isAggregate: boolean;
+      isAggregate: boolean;
   isDirectory: boolean;
+  diffKind: number;
+  deltaBytes: number;
 }
-
-interface GpuNodeMetadata {
-  name: string;
-  sizeBytes: number;
-  path: string;
-  category: string;
-  junk: boolean;
-  reclaimable: boolean;
-  isDirectory: boolean;
-  isAggregate: boolean;
-  parentNodeIndex: number;
-}
-
-const CATEGORY_NAMES = ["System", "Applications", "User Data", "Media/Games"];
 
 export class SiliconGridRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -674,6 +665,7 @@ export class SiliconGridRenderer {
   private instanceNodeMetadata: GpuNodeMetadata[] = [];
   private readonly visibleCategories = new Set([0, 1, 2, 3]);
   private selectedNodeIndex: number | null = null;
+  private pendingFocusNodeIndex: number | null = null;
   private nodesDirty = false;
   private contextLost = false;
   private cameraX = 0.5;
@@ -793,6 +785,25 @@ export class SiliconGridRenderer {
     this.scheduleViewportRefresh();
   }
 
+  /** Queues a node that must be selected and framed as soon as the next buffer arrives. */
+  public requestFocusNode(nodeIndex: number): void {
+    this.pendingFocusNodeIndex = nodeIndex;
+  }
+
+  /** Selects and frames an already loaded node; returns `false` when it is not on the current die. */
+  public focusIndexedNode(nodeIndex: number): boolean {
+    const node = this.getVisibleNodeRects().find((candidate) => candidate.nodeIndex === nodeIndex);
+    if (!node) {
+      return false;
+    }
+    this.selectedNodeIndex = nodeIndex;
+    this.rebuildFilteredInstances();
+    this.focusCameraOn(node);
+    // Negative coordinates flag a programmatic focus so listeners never drill through.
+    this.onNodeSelect(node, -1, -1);
+    return true;
+  }
+
   public beginLoading(message: string): void {
     this.viewportRevision += 1;
     this.hasFreshBuffer = false;
@@ -906,6 +917,8 @@ export class SiliconGridRenderer {
         reclaimable: nodeMetadata.reclaimable,
         isAggregate: nodeMetadata.isAggregate,
         isDirectory: nodeMetadata.isDirectory,
+        diffKind: nodeMetadata.diffKind,
+        deltaBytes: nodeMetadata.deltaBytes,
       });
     }
     return nodes;
@@ -1498,6 +1511,8 @@ export class SiliconGridRenderer {
         reclaimable: metadata?.reclaimable ?? false,
         isAggregate: metadata?.isAggregate ?? false,
         isDirectory: metadata?.isDirectory ?? false,
+        diffKind: metadata?.diffKind ?? 0,
+        deltaBytes: metadata?.deltaBytes ?? 0,
       };
     };
 
@@ -1733,8 +1748,8 @@ export class SiliconGridRenderer {
       ]);
       const latestLayoutRevision = await invoke<number>("get_gpu_layout_revision");
       if (
-        requestedLayoutRevision !== latestLayoutRevision ||
-        metadata.layoutRevision !== requestedLayoutRevision
+        isStaleLayoutRevision(requestedLayoutRevision, latestLayoutRevision) ||
+        isStaleLayoutRevision(requestedLayoutRevision, metadata.layoutRevision)
       ) {
         this.refreshAfterRequest = true;
         return;
@@ -1801,42 +1816,9 @@ export class SiliconGridRenderer {
   ): void {
     const nodeCount = instanceData.length / GPU_NODE_FLOATS;
     validateGpuNodeMetadataBuffers(nodeCount, metadataBuffers);
-    const metadata = metadataBuffers.labels.map((label, index): GpuNodeMetadata => {
-      const fields = label.split("\0");
-      if (
-        fields.length !== 9 ||
-        fields[0].length === 0 ||
-        fields[2].length === 0 ||
-        fields.slice(4, 8).some((field) => field !== "0" && field !== "1")
-      ) {
-        throw new Error(`Invalid visible GPU metadata at index ${index}.`);
-      }
-      const sizeBytes = Number(fields[1]);
-      const categoryId = Number(fields[3]);
-      const parentNodeIndex = Number(fields[8]);
-      if (
-        !Number.isFinite(sizeBytes) ||
-        sizeBytes < 0 ||
-        !Number.isInteger(categoryId) ||
-        categoryId < 0 ||
-        categoryId > 3 ||
-        !Number.isSafeInteger(parentNodeIndex) ||
-        parentNodeIndex < 0
-      ) {
-        throw new Error(`Invalid visible GPU metadata values at index ${index}.`);
-      }
-      return {
-        name: fields[0],
-        sizeBytes,
-        path: fields[2],
-        category: CATEGORY_NAMES[categoryId],
-        junk: fields[4] === "1",
-        reclaimable: fields[5] === "1",
-        isDirectory: fields[6] === "1",
-        isAggregate: fields[7] === "1",
-        parentNodeIndex,
-      };
-    });
+    const metadata: GpuNodeMetadata[] = metadataBuffers.labels.map((label, index) =>
+      parseGpuNodeLabel(label, index)
+    );
     if (metadata.length !== nodeCount) {
       throw new Error("Visible GPU metadata count does not match the node buffer.");
     }
@@ -1845,6 +1827,11 @@ export class SiliconGridRenderer {
     this.sourceNodeMetadata = metadata;
     this.rebuildFilteredInstances();
     this.hasFreshBuffer = true;
+    if (this.pendingFocusNodeIndex !== null) {
+      const pending = this.pendingFocusNodeIndex;
+      this.pendingFocusNodeIndex = null;
+      this.focusIndexedNode(pending);
+    }
   }
 
   private renderFrame(nowMs: number): void {
