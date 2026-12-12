@@ -296,6 +296,7 @@ void main() {
   float size_px = max(v_px_size.x, v_px_size.y);
   float meso_lod = smoothstep(64.0, 112.0, size_px);
   float micro_lod = smoothstep(208.0, 272.0, size_px);
+  float is_win32_protected = step(0.5, mod(floor(v_meta.z / 128.0), 2.0));
 
   // Canonical category palette in src/types/ipc.ts (System #3b82f6, Applications
   // #06b6d4, User Data #8855f7, Media #f59e0b). CATEGORY_GAIN is the single knob for
@@ -311,6 +312,10 @@ void main() {
   } else if (v_meta.y > 2.5) {
     category_color = vec3(0.961, 0.620, 0.043);
   }
+  // Compensate for CATEGORY_GAIN so the protected base tint lands on exact #282828,
+  // then keep the shared gain/saturation pipeline and downstream die lighting intact.
+  vec3 win32_protected_tint = vec3(40.0 / 255.0) / CATEGORY_GAIN;
+  category_color = mix(category_color, win32_protected_tint, is_win32_protected);
   category_color *= CATEGORY_GAIN;
   float block_luma = dot(category_color, vec3(0.2126, 0.7152, 0.0722));
   category_color = mix(vec3(block_luma), category_color, CATEGORY_SATURATION);
@@ -387,6 +392,26 @@ void main() {
   float luminance = dot(color, vec3(0.24, 0.62, 0.14));
   color = mix(color, vec3(luminance * 0.78), is_context_dimmed * 0.68);
   alpha = mix(alpha, 0.28, is_context_dimmed);
+  float protected_luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  color = mix(color, vec3(protected_luminance), is_win32_protected);
+  float is_lock_target = step(0.5, mod(floor(v_meta.z / 256.0), 2.0));
+  // Keep the decal legible on broad roofs and at steep camera angles without letting it
+  // grow beyond a compact surface badge on small protected cells.
+  float lock_pixel_size = clamp(min(v_px_size.x, v_px_size.y) * 0.14, 30.0, 72.0);
+  vec2 lock_p = (v_uv - vec2(0.5)) * v_px_size / lock_pixel_size;
+  vec2 body_q = abs(vec2(lock_p.x, lock_p.y - 0.22)) - vec2(0.31, 0.25);
+  float body_distance = length(max(body_q, 0.0)) + min(max(body_q.x, body_q.y), 0.0) - 0.065;
+  float aa = max(fwidth(body_distance), 0.012);
+  float body = 1.0 - smoothstep(-aa, aa, body_distance);
+  float shackle_distance = abs(length(lock_p - vec2(0.0, -0.015)) - 0.22) - 0.065;
+  float shackle = (1.0 - smoothstep(-aa, aa, shackle_distance)) * step(lock_p.y, 0.035);
+  float silhouette = max(body, shackle) * is_lock_target * v_top_face;
+  float keyhole_dot = 1.0 - smoothstep(0.045, 0.065, length(lock_p - vec2(0.0, 0.18)));
+  float keyhole_stem = (1.0 - smoothstep(0.045, 0.065, abs(lock_p.x)))
+    * (1.0 - smoothstep(0.36, 0.39, lock_p.y)) * step(0.22, lock_p.y);
+  float keyhole = max(keyhole_dot, keyhole_stem) * silhouette;
+  color = mix(color, vec3(0.76, 0.80, 0.84), silhouette);
+  color = mix(color, vec3(0.20, 0.23, 0.27), keyhole);
   out_color = vec4(color, alpha);
 }
 `;
@@ -613,6 +638,8 @@ export interface GpuNodeRect {
   isDirectory: boolean;
   diffKind: number;
   deltaBytes: number;
+  win32Protected: boolean;
+  win32ProtectedFolder: boolean;
 }
 
 export class SiliconGridRenderer {
@@ -932,6 +959,8 @@ export class SiliconGridRenderer {
         isDirectory: nodeMetadata.isDirectory,
         diffKind: nodeMetadata.diffKind,
         deltaBytes: nodeMetadata.deltaBytes,
+        win32Protected: nodeMetadata.win32Protected,
+        win32ProtectedFolder: nodeMetadata.win32ProtectedFolder,
       });
     }
     return nodes;
@@ -1495,6 +1524,7 @@ export class SiliconGridRenderer {
     }
     const node = this.hitTest(event);
     this.selectedNodeIndex = node ? node.nodeIndex : null;
+    this.overlayDirty = true;
     this.rebuildFilteredInstances();
     this.onNodeSelect(node, event.clientX, event.clientY);
   };
@@ -1536,6 +1566,8 @@ export class SiliconGridRenderer {
         isDirectory: metadata?.isDirectory ?? false,
         diffKind: metadata?.diffKind ?? 0,
         deltaBytes: metadata?.deltaBytes ?? 0,
+        win32Protected: metadata?.win32Protected ?? false,
+        win32ProtectedFolder: metadata?.win32ProtectedFolder ?? false,
       };
     };
 

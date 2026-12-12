@@ -375,6 +375,10 @@ mod app_runtime {
             index.build_full_path(node_index)
         };
 
+        if crate::gpu_layout::is_win32_protected_path(&path) {
+            return Err(String::from("This Win32 system item is protected."));
+        }
+
         tauri::async_runtime::spawn_blocking(move || platform::open_in_explorer(&path))
             .await
             .map_err(|err| format!("Explorer launch worker thread panicked: {err}"))?

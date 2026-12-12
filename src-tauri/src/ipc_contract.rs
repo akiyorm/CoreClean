@@ -35,7 +35,7 @@ pub const GPU_FLAG_MICRO_AGGREGATE: f32 = 16.0;
 pub const VISIBLE_LABEL_SEPARATOR: char = '\0';
 
 /// Number of `NUL`-separated fields in one visible-node label.
-pub const VISIBLE_LABEL_FIELD_COUNT: usize = 11;
+pub const VISIBLE_LABEL_FIELD_COUNT: usize = 13;
 
 /// Display name used for coalesced micro-cell aggregates.
 pub const VISIBLE_AGGREGATE_LABEL_NAME: &str = "Micro-cell cache";
@@ -105,6 +105,8 @@ pub struct VisibleNodeLabel {
     pub diff_kind: u8,
     /// Signed byte delta recorded by the snapshot comparison.
     pub diff_bytes: i64,
+    pub win32_protected: bool,
+    pub win32_protected_folder: bool,
 }
 
 impl VisibleNodeLabel {
@@ -112,7 +114,7 @@ impl VisibleNodeLabel {
     #[must_use]
     pub fn encode(&self) -> String {
         format!(
-            "{name}{sep}{size}{sep}{path}{sep}{category}{sep}{junk}{sep}{reclaimable}{sep}{directory}{sep}{aggregate}{sep}{parent}{sep}{diff_kind}{sep}{diff_bytes}",
+            "{name}{sep}{size}{sep}{path}{sep}{category}{sep}{junk}{sep}{reclaimable}{sep}{directory}{sep}{aggregate}{sep}{parent}{sep}{diff_kind}{sep}{diff_bytes}{sep}{win32_protected}{sep}{win32_protected_folder}",
             name = self.name,
             sep = VISIBLE_LABEL_SEPARATOR,
             size = self.size_bytes,
@@ -125,6 +127,8 @@ impl VisibleNodeLabel {
             parent = self.parent_node_index,
             diff_kind = self.diff_kind,
             diff_bytes = self.diff_bytes,
+            win32_protected = u8::from(self.win32_protected),
+            win32_protected_folder = u8::from(self.win32_protected_folder),
         )
     }
 
@@ -160,6 +164,8 @@ impl VisibleNodeLabel {
         let reclaimable = flag_at(5, "reclaimable")?;
         let is_directory = flag_at(6, "directory")?;
         let is_aggregate = flag_at(7, "aggregate")?;
+        let win32_protected = flag_at(11, "Win32 protected")?;
+        let win32_protected_folder = flag_at(12, "Win32 protected folder")?;
         let size_bytes: u64 = fields[1].parse().map_err(|_| {
             format!(
                 "Invalid visible GPU metadata: size '{}' is not a non-negative integer.",
@@ -212,6 +218,8 @@ impl VisibleNodeLabel {
             parent_node_index,
             diff_kind,
             diff_bytes,
+            win32_protected,
+            win32_protected_folder,
         })
     }
 }
@@ -265,6 +273,8 @@ mod tests {
             parent_node_index: 8_192,
             diff_kind: 3,
             diff_bytes: 4_096,
+            win32_protected: false,
+            win32_protected_folder: false,
         }
     }
 
@@ -332,7 +342,9 @@ mod tests {
                 "0\0",
                 "8192\0",
                 "3\0",
-                "4096"
+                "4096\0",
+                "0\0",
+                "0"
             )
         );
         assert_eq!(
@@ -361,6 +373,8 @@ mod tests {
             parent_node_index: 5,
             diff_kind: 0,
             diff_bytes: 0,
+            win32_protected: false,
+            win32_protected_folder: false,
         };
         assert_eq!(
             VisibleNodeLabel::decode(&aggregate.encode()).expect("decode aggregate label"),

@@ -15,6 +15,8 @@ const MIN_DETAILED_CHILD_FRACTION: f64 = 0.005;
 const GPU_FLAG_DIRECTORY: f32 = 4.0;
 pub const GPU_FLAG_MICRO_AGGREGATE: f32 = 16.0;
 const GPU_FLAG_CONTAINER: f32 = 64.0;
+const GPU_FLAG_WIN32_PROTECTED: f32 = 128.0;
+const GPU_FLAG_WIN32_LOCK_TARGET: f32 = 256.0;
 const ROOT_LAYOUT_DEPTH: f32 = 0.0;
 const GPU_HIERARCHY_DEPTH_STEP: f32 = 1.0;
 const DIE_CONTENT_LEFT: f32 = 0.08;
@@ -256,7 +258,13 @@ pub fn build_gpu_layout_with_stats(
         } else {
             visible_child_weight(node_children, nodes)
         };
-        layout.push(task_to_gpu_node(task, node, total_bytes, child_weight > 0));
+        layout.push(task_to_gpu_node(
+            task,
+            node,
+            total_bytes,
+            child_weight > 0,
+            index,
+        ));
         node_indices.push(task.node_idx);
         aggregate_sizes.push(task.aggregate_bytes);
 
@@ -288,6 +296,7 @@ fn task_to_gpu_node(
     node: FileNode,
     total_bytes: u64,
     has_container_children: bool,
+    index: &VolumeIndex,
 ) -> GpuNode {
     let mut flags = 0.0;
     let is_junk = if task.aggregate_bytes > 0 {
@@ -306,6 +315,13 @@ fn task_to_gpu_node(
     }
     if has_container_children {
         flags += GPU_FLAG_CONTAINER;
+    }
+    let win32_protected = is_win32_protected_node(index, task.node_idx);
+    if win32_protected {
+        flags += GPU_FLAG_WIN32_PROTECTED;
+    }
+    if is_win32_lock_target_node(index, task.node_idx) {
+        flags += GPU_FLAG_WIN32_LOCK_TARGET;
     }
     let visible_size = if task.aggregate_bytes > 0 {
         task.aggregate_bytes
@@ -420,6 +436,7 @@ fn build_flat_layout(
             nodes[task.node_idx],
             total_bytes,
             false,
+            index,
         ));
         node_indices.push(task.node_idx);
         aggregate_sizes.push(task.aggregate_bytes);
@@ -938,6 +955,150 @@ pub fn category_id_for_root_name(name: &str) -> f32 {
     }
 }
 
+/// Matches the user-protected Windows locations without changing their base category.
+pub fn is_win32_protected_path(path: &str) -> bool {
+    let normalized = path
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let root_protected = [
+        r"c:\system volume information",
+        r"c:\recovery",
+        r"c:\documents and settings",
+        r"c:\windows\system32",
+        r"c:\windows\syswow64",
+        r"c:\windows\winsxs",
+        r"c:\windows\boot",
+        r"c:\windows\systemapps",
+        r"c:\windows\serviceprofiles",
+        r"c:\windows\security",
+        r"c:\windows\fonts",
+        r"c:\windows\microsoft.net",
+        r"c:\windows\assembly",
+    ];
+    if root_protected
+        .iter()
+        .any(|root| normalized == *root || normalized.starts_with(&format!("{root}\\")))
+    {
+        return true;
+    }
+    let Some(name) = normalized.strip_prefix(r"c:\") else {
+        return false;
+    };
+    !name.contains('\\') && (name.ends_with(".sys") || name.ends_with(".inf"))
+}
+
+pub fn is_win32_protected_folder_path(path: &str) -> bool {
+    let normalized = path
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    [
+        r"c:\system volume information",
+        r"c:\recovery",
+        r"c:\documents and settings",
+        r"c:\windows\system32",
+        r"c:\windows\winsxs",
+        r"c:\windows\boot",
+        r"c:\windows\systemapps",
+        r"c:\windows\security",
+        r"c:\windows\fonts",
+        r"c:\windows\assembly",
+    ]
+    .iter()
+    .any(|folder| normalized == *folder)
+}
+
+fn is_win32_lock_target_node(index: &VolumeIndex, node_idx: usize) -> bool {
+    if !index.volume_root.trim_end_matches('\\').eq_ignore_ascii_case("C:") {
+        return false;
+    }
+    let Some(node) = index.nodes.get(node_idx) else {
+        return false;
+    };
+    let name = index.node_name(node_idx);
+    let parent_idx = node.parent_frn as usize;
+    if parent_idx == NTFS_ROOT_FRN as usize {
+        return (!node.is_dir()
+            && name.len() >= 4
+            && name[name.len() - 4..].eq_ignore_ascii_case(".sys"))
+            || (node.is_dir()
+                && ["system volume information", "recovery", "documents and settings"]
+                    .iter()
+                    .any(|target| name.eq_ignore_ascii_case(target)));
+    }
+    if !node.is_dir() || !index.node_name(parent_idx).eq_ignore_ascii_case("Windows") {
+        return false;
+    }
+    index.nodes.get(parent_idx).is_some_and(|parent| parent.parent_frn == NTFS_ROOT_FRN)
+        && ["system32", "winsxs", "boot", "systemapps", "security", "fonts", "assembly"]
+            .iter()
+            .any(|target| name.eq_ignore_ascii_case(target))
+}
+
+fn is_win32_protected_node(index: &VolumeIndex, node_idx: usize) -> bool {
+    if !index
+        .volume_root
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case("C:")
+    {
+        return false;
+    }
+    const ROOT_DIRS: &[&str] = &[
+        "system volume information",
+        "recovery",
+        "documents and settings",
+    ];
+    const WINDOWS_DIRS: &[&str] = &[
+        "system32",
+        "syswow64",
+        "winsxs",
+        "boot",
+        "systemapps",
+        "serviceprofiles",
+        "security",
+        "fonts",
+        "microsoft.net",
+        "assembly",
+    ];
+    let mut cursor = node_idx;
+    while let Some(node) = index.nodes.get(cursor) {
+        let name = index.node_name(cursor);
+        let parent_idx = node.parent_frn as usize;
+        if parent_idx == NTFS_ROOT_FRN as usize {
+            if ROOT_DIRS
+                .iter()
+                .any(|protected| name.eq_ignore_ascii_case(protected))
+                || (!node.is_dir()
+                    && (name.len() >= 4
+                        && (name[name.len() - 4..].eq_ignore_ascii_case(".sys")
+                            || name[name.len() - 4..].eq_ignore_ascii_case(".inf"))))
+            {
+                return true;
+            }
+        }
+        if WINDOWS_DIRS
+            .iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+            && index.node_name(parent_idx).eq_ignore_ascii_case("Windows")
+            && index
+                .nodes
+                .get(parent_idx)
+                .is_some_and(|parent| parent.parent_frn == NTFS_ROOT_FRN)
+        {
+            return true;
+        }
+        if parent_idx == cursor || parent_idx == NTFS_ROOT_FRN as usize {
+            break;
+        }
+        cursor = parent_idx;
+    }
+    false
+}
+
+/// Matches the user-protected Windows locations without changing their base category.
 /// Returns only intersecting nodes that are at least 2 px in both screen dimensions.
 #[must_use]
 pub fn cull_gpu_nodes(layout: &[GpuNode], viewport: GpuViewport) -> Vec<GpuNode> {
@@ -1053,9 +1214,12 @@ pub fn gpu_node_metadata_at_positions(
             node.size
         };
         let path = index.build_full_path(node_idx);
+        let win32_protected = is_win32_protected_path(&path);
+        let win32_protected_folder =
+            aggregate_size == 0 && node.is_dir() && is_win32_protected_folder_path(&path);
         let gpu_flags = gpu_node.flags as u16;
         let junk = gpu_flags & 1 != 0;
-        let reclaimable = junk && !crate::cleaner::is_safelisted_path(&path);
+        let reclaimable = junk && !crate::cleaner::is_safelisted_path(&path) && !win32_protected;
         let name = if aggregate_size > 0 {
             VISIBLE_AGGREGATE_LABEL_NAME
         } else {
@@ -1085,6 +1249,8 @@ pub fn gpu_node_metadata_at_positions(
             parent_node_index: node.parent_frn,
             diff_kind: node_diff.map_or(0, |entry| entry.kind),
             diff_bytes: node_diff.map_or(0, |entry| entry.delta_bytes),
+            win32_protected,
+            win32_protected_folder,
         }
         .encode();
         label_bytes = label_bytes.saturating_add(label.len());

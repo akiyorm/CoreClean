@@ -5,16 +5,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW,
     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
-};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    ILClone, ILFindLastID, ILRemoveLastID, SHOpenFolderAndSelectItems, SHParseDisplayName,
+};
 
 use crate::ipc_types::{APP_NAME, APP_VERSION};
 
@@ -114,49 +116,56 @@ struct ReadUsnJournalDataV0 {
 
 const FSCTL_READ_USN_JOURNAL_CODE: u32 = 0x0009_00BB;
 const FSCTL_QUERY_USN_JOURNAL_CODE: u32 = 0x0009_00F4;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const STARTUP_FLAGS_USE_POSITION_AND_SHOW: u32 = 0x0000_0005;
-
 /// Opens Windows Explorer at the parent folder with the target item selected.
 ///
 /// Files and folders both use the exact `Open file location` behavior; the target is
 /// never executed or launched, and any `\\?\` prefix is stripped first.
 pub fn open_in_explorer(path: &str) -> Result<(), String> {
-    let command_line = explorer_command_line(path)?;
-    let application: Vec<u16> = "explorer.exe".encode_utf16().chain([0]).collect();
-    let mut command_line: Vec<u16> = command_line.encode_utf16().chain([0]).collect();
-    let startup = STARTUPINFOW {
-        cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(u32::MAX),
-        dwX: 2020,
-        dwY: 80,
-        dwFlags: windows::Win32::System::Threading::STARTUPINFOW_FLAGS(
-            STARTUP_FLAGS_USE_POSITION_AND_SHOW,
-        ),
-        wShowWindow: 1,
-        ..STARTUPINFOW::default()
-    };
-    let mut process_info = PROCESS_INFORMATION::default();
+    let normalized_path = normalize_explorer_path(path)?;
+    let wide_path: Vec<u16> = normalized_path.encode_utf16().chain([0]).collect();
+    let mut target_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe {
-        CreateProcessW(
-            PCWSTR::from_raw(application.as_ptr()),
-            Some(PWSTR(command_line.as_mut_ptr())),
+        SHParseDisplayName(
+            PCWSTR::from_raw(wide_path.as_ptr()),
             None,
+            &mut target_pidl,
+            0,
             None,
-            false,
-            PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW),
-            None,
-            PCWSTR::null(),
-            &startup,
-            &mut process_info,
         )
-        .map_err(|error| format!("Failed to open the selected item in Explorer: {error}"))?;
-        let _ = CloseHandle(process_info.hThread);
-        let _ = CloseHandle(process_info.hProcess);
+        .map_err(|error| format!("Could not resolve the selected path for Explorer: {error}"))?;
+        if target_pidl.is_null() {
+            return Err(String::from(
+                "Windows could not resolve the selected item for Explorer.",
+            ));
+        }
+        let child_pidl = ILFindLastID(target_pidl);
+        let parent_pidl = ILClone(target_pidl);
+        if child_pidl.is_null() || parent_pidl.is_null() {
+            CoTaskMemFree(Some(target_pidl.cast()));
+            if !parent_pidl.is_null() {
+                CoTaskMemFree(Some(parent_pidl.cast()));
+            }
+            return Err(String::from(
+                "Windows could not prepare the selected item for Explorer.",
+            ));
+        }
+        if !ILRemoveLastID(Some(parent_pidl)).as_bool() {
+            CoTaskMemFree(Some(target_pidl.cast()));
+            CoTaskMemFree(Some(parent_pidl.cast()));
+            return Err(String::from(
+                "Windows could not resolve the selected item's parent folder.",
+            ));
+        }
+        let result = SHOpenFolderAndSelectItems(parent_pidl, Some(&[child_pidl]), 0)
+            .map_err(|error| format!("Could not select the item in File Explorer: {error}"));
+        CoTaskMemFree(Some(target_pidl.cast()));
+        CoTaskMemFree(Some(parent_pidl.cast()));
+        result?;
     }
     Ok(())
 }
 
-fn explorer_command_line(path: &str) -> Result<String, String> {
+fn normalize_explorer_path(path: &str) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('"') {
         return Err(String::from("The selected Explorer path is invalid."));
@@ -173,7 +182,7 @@ fn explorer_command_line(path: &str) -> Result<String, String> {
     } else {
         trimmed.to_string()
     };
-    Ok(format!("/select,\"{normalized}\""))
+    Ok(normalized)
 }
 
 /// Returns the `(total_bytes, free_bytes)` capacity of one mounted volume root.
@@ -464,24 +473,24 @@ mod tests {
     #[test]
     fn explorer_selects_files_and_directories_in_their_parent_folder() {
         assert_eq!(
-            explorer_command_line(r"\\?\C:\Program Files\app.exe").expect("file path is valid"),
-            r#"/select,"C:\Program Files\app.exe""#
+            normalize_explorer_path(r"\\?\C:\Program Files\app.exe").expect("file path is valid"),
+            r"C:\Program Files\app.exe"
         );
         assert_eq!(
-            explorer_command_line(r"\\?\C:\Users\Emre").expect("directory path is valid"),
-            r#"/select,"C:\Users\Emre""#
+            normalize_explorer_path(r"\\?\C:\Users\Emre").expect("directory path is valid"),
+            r"C:\Users\Emre"
         );
         assert_eq!(
-            explorer_command_line(r"\\?\UNC\server\share\file.txt")
+            normalize_explorer_path(r"\\?\UNC\server\share\file.txt")
                 .expect("UNC file path is valid"),
-            r#"/select,"\\server\share\file.txt""#
+            r"\\server\share\file.txt"
         );
         assert_eq!(
-            explorer_command_line(r"C:\Users\Emre\AppData").expect("plain path is valid"),
-            r#"/select,"C:\Users\Emre\AppData""#
+            normalize_explorer_path(r"C:\Users\Emre\AppData").expect("plain path is valid"),
+            r"C:\Users\Emre\AppData"
         );
-        assert!(explorer_command_line(r#"C:\bad"name.txt"#).is_err());
-        assert!(explorer_command_line("   ").is_err());
+        assert!(normalize_explorer_path(r#"C:\bad"name.txt"#).is_err());
+        assert!(normalize_explorer_path("   ").is_err());
     }
 
     #[test]

@@ -1030,6 +1030,14 @@ body {
   text-transform: uppercase;
 }
 
+.context-menu-lock-note {
+  padding: 5px 10px 8px;
+  color: #d2d2d2;
+  font: 600 10px var(--font-mono);
+}
+
+.context-menu-lock-note[hidden] { display: none; }
+
 .node-context-menu [role="menuitem"] {
   min-height: 32px;
   padding: 0 10px;

@@ -7,7 +7,7 @@ export const GPU_NODE_FLOATS = 8;
 export const GPU_NODE_MAX_VISIBLE = 20000;
 
 /** Number of NUL-separated fields in one visible-node label. */
-export const GPU_NODE_LABEL_FIELDS = 11;
+export const GPU_NODE_LABEL_FIELDS = 13;
 
 /** Separator between the fields of one visible-node label. */
 export const GPU_NODE_LABEL_SEPARATOR = "\0";
@@ -77,6 +77,8 @@ export interface GpuNodeMetadata {
   parentNodeIndex: number;
   diffKind: number;
   deltaBytes: number;
+  win32Protected: boolean;
+  win32ProtectedFolder: boolean;
 }
 
 /**
@@ -91,7 +93,7 @@ export function parseGpuNodeLabel(label: string, index: number): GpuNodeMetadata
     fields.length !== GPU_NODE_LABEL_FIELDS ||
     fields[0].length === 0 ||
     fields[2].length === 0 ||
-    fields.slice(4, 8).some((field) => field !== "0" && field !== "1")
+    [...fields.slice(4, 8), fields[11], fields[12]].some((field) => field !== "0" && field !== "1")
   ) {
     throw new Error(`Invalid visible GPU metadata at index ${index}.`);
   }
@@ -127,6 +129,8 @@ export function parseGpuNodeLabel(label: string, index: number): GpuNodeMetadata
     parentNodeIndex,
     diffKind,
     deltaBytes,
+    win32Protected: fields[11] === "1",
+    win32ProtectedFolder: fields[12] === "1",
   };
 }
 

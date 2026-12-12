@@ -1098,6 +1098,9 @@ class HudController {
     if (this.hoverCalloutKey !== key) {
       this.hoverCalloutNameEl.textContent = node.name || node.path;
       this.hoverCalloutCategoryEl.textContent = node.category;
+      if (node.win32Protected) {
+        this.hoverCalloutCategoryEl.textContent = `${node.category} · Win32`;
+      }
       const categoryColor = categoryColorForName(node.category);
       this.hoverCalloutCategoryEl.style.color = categoryColor;
       this.hoverCalloutCategoryEl.style.borderColor = `${categoryColor}55`;
@@ -1169,18 +1172,19 @@ class HudController {
       return;
     }
     this.contextMenuNode = node;
-    const canOpenFolder = node.isDirectory;
     const canOpenExplorer = Boolean(node.path);
     const canPreview = node.reclaimable;
+    const isLocked = node.win32Protected;
+    const lockNote = this.contextMenuEl.querySelector<HTMLElement>("[data-win32-lock-note]");
+    if (lockNote) lockNote.hidden = !isLocked;
     const availability: Record<string, boolean> = {
-      "open-folder": canOpenFolder,
       "open-explorer": canOpenExplorer,
       "copy-path": canOpenExplorer,
       "preview-clean": canPreview,
       inspect: true,
     };
     for (const button of this.contextMenuButtons) {
-      button.disabled = !availability[button.dataset.contextAction ?? ""];
+      button.disabled = isLocked || !availability[button.dataset.contextAction ?? ""];
     }
 
     this.contextMenuEl.hidden = false;
@@ -1204,17 +1208,13 @@ class HudController {
       return;
     }
     switch (action) {
-      case "open-folder":
-        if (node.isDirectory) {
-          this.openFolderHandler?.(node, node.path);
-        }
-        break;
       case "open-explorer":
-        if (node.path) {
+        if (node.path && !node.win32Protected) {
           await this.openExplorerHandler?.(node.nodeIndex);
         }
         break;
       case "copy-path":
+        if (node.win32Protected) break;
         try {
           await navigator.clipboard.writeText(node.path);
           this.setStatus("Copied the selected path to the clipboard.", true);
@@ -1422,7 +1422,7 @@ class HudController {
       ...(diffText ? [`Snapshot: ${diffText}`] : []),
     ].join(" · ");
     this.openFolderBtnEl.disabled = !node.isDirectory;
-    this.openExplorerBtnEl.disabled = false;
+    this.openExplorerBtnEl.disabled = node.win32Protected;
     this.selectedNodeCardEl.hidden = false;
   }
 
