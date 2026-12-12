@@ -1,0 +1,63 @@
+CoreClean changelog
+Versions below are retrospective milestone labels. Dates come from the development reports, which recorded the internal build as 1.0.0.
+
+### v0.1.0 (2026-12-02) - Treemap Navigation & Safer Cleanup
+
++ Added: Interactive treemap inspection, category filters, and breadcrumb navigation.
++ Added: Dry-run cleanup review with a separate confirmation step and SQLite cleanup history.
++ Added: Background disk capacity monitoring and a rescan prompt when the map became stale.
+
+---
+
++ Changed: Introduced a frameless window, responsive header, and map-specific context menu.
++ Fixed: Kept cleanup batches running when individual files were locked or failed, with per-item results in history.
++ Fixed: Kept the map visible during zoom and corrected block striping in nested layouts.
+
+---
+
+### v0.2.0 (2026-12-03) - 3D Treemap & Live NTFS Index
+
++ Added: 2D and 3D treemap modes with orbit controls and animated folder focus.
++ Added: Incremental NTFS updates via the USN Journal and scan comparisons against a saved baseline.
++ Added: Persistent scan cache, filterable index search, and saved queries.
++ Added: Volume Health with capacity forecasts and USN journal status.
++ Added: Protected Windows areas on the map with file actions disabled for those paths.
+
+---
+
++ Fixed: Preserved nested layouts on large volumes within the renderer's memory budget.
++ Fixed: Open in Explorer selects the requested item instead of opening a generic window.
+
+---
+
+### v0.3.0 (2026-12-04) - Drive Blueprints & Expanded Cleaner Rules
+
++ Added: Drive model and capacity labels with distinct SSD, HDD, and USB chassis views.
++ Added: Grouped Windows, browser, application, and GPU cleanup rules, with previews for selected rules.
+
+---
+
++ Changed: Separated cleaner settings from the dry-run results and expanded the catalog from 17 to 54 rules.
+
+---
+
+- Removed: The per-rule form in favor of a collapsible selection tree.
+
+---
+
+### v0.4.0 (2026-12-09) - Windows Installer & Privilege Isolation
+
++ Added: Custom Inno Setup packaging with WebView2 detection and silent provisioning when the runtime is missing.
++ Added: On-demand elevation for the headless NTFS scan helper.
++ Added: Strict Content Security Policy and optional Authenticode signing for release packaging.
+
+---
+
++ Changed: Bound confirmed cleanup to its preview plan and rechecked NTFS target identity before deletion.
++ Changed: Stripped release symbols and remapped local build paths.
++ Fixed: Stopped cleanup when stored rule overrides could not be read.
+
+---
+
+- Removed: Administrator privileges at normal UI startup.
+- Removed: The shared preview-and-execute endpoint.

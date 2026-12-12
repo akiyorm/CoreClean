@@ -1,0 +1,16 @@
+### v0.6.0 (2026-12-13) - Cleaner Catalog, Preview UI & New Icon
++ Added: 224 Windows cleaning rules covering browsers, communication/media apps, developer tools, and system maintenance with SQLite vacuuming, regex/glob filters, and user-scoped Recycle Bin support
++ Added: Background installed-app detection with a 30-second cache, hiding uninstalled applications by default and tagging them with "(Not in system)" when shown
++ Added: Right-aligned target path previews with dynamic middle truncation, left-edge opacity fade, and 250ms delayed tooltips for truncated or multi-path rules
++ Added: Emerald green pill "Clean" button in the top bar that appears after a successful scan completes
++ Added: "Details clean preview" toggle in Cleaner Settings (off by default) to switch between the minimal Clean Preview and full technical telemetry, duplicate finder, scan comparison, and SQLite audit history
++ Added: Crisp SVG info/warning icons on rule rows and accessible SVG close icons in modal headers
+---
++ Changed: Renamed "Dry-Run Preview" to "Clean Preview" with a streamlined default view showing matched file counts and reclaimable space
++ Changed: Replaced the sidebar horizontal slide animation with a 240ms opacity, blur, and subtle scale transition with a 750ms hide delay
++ Changed: Updated the application, titlebar, and installer icons to the new `Icon2.ico` asset set
++ Changed: Renamed the application temporary files rule to made Windows System Cache, Installer Cache, and Downloaded Program Files opt-out defaults
++ Fixed: False-positive app detection on shared vendor/user folders by requiring exact product folder or registry matches
+---
+- Removed: 26 obsolete/legacy application groups (including Flash Player, Silverlight, RealPlayer, Safari, Google Toolbar, and Yahoo! Messenger)
+- Removed: Narrow left-edge sidebar trigger strip and native HTML `title` attributes on rule rows

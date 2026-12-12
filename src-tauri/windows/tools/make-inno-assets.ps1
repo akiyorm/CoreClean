@@ -2,12 +2,13 @@ param(
     [string]$OutDir = "$PSScriptRoot\..\assets"
 )
 
+$ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$iconPath = Join-Path $PSScriptRoot "..\..\icons\icon.png"
+$iconPath = Join-Path $PSScriptRoot "..\..\..\assets\icon\PNG\Icon.png"
 if (-not (Test-Path -LiteralPath $iconPath)) {
     throw "CoreClean icon not found: $iconPath"
 }
@@ -39,8 +40,17 @@ function New-CoreCleanBackdrop {
     $graphics.FillRectangle($headerBrush, 0, 0, $width, 70 * $Scale)
 
     $icon = [System.Drawing.Image]::FromFile($iconPath)
-    $graphics.DrawImage($icon, 26 * $Scale, 90 * $Scale, 120 * $Scale, 120 * $Scale)
-    $icon.Dispose()
+    try {
+        $graphicSize = 120 * $Scale
+        $fit = $graphicSize / [Math]::Max($icon.Width, $icon.Height)
+        $graphicWidth = [int][Math]::Round($icon.Width * $fit)
+        $graphicHeight = [int][Math]::Round($icon.Height * $fit)
+        $graphicX = [int][Math]::Round(26 * $Scale + ($graphicSize - $graphicWidth) / 2)
+        $graphicY = [int][Math]::Round(90 * $Scale + ($graphicSize - $graphicHeight) / 2)
+        $graphics.DrawImage($icon, $graphicX, $graphicY, $graphicWidth, $graphicHeight)
+    } finally {
+        $icon.Dispose()
+    }
 
     $brandFont = New-Object System.Drawing.Font(
         "Segoe UI Semibold",

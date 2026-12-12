@@ -36,3 +36,6 @@ rapor*.txt
 /*.ps1
 /*.bat
 /Self
+*.exe
+installer/output/
+

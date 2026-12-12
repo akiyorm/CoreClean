@@ -250,9 +250,14 @@ interface CleanerRuleView {
   category: string;
   group: string | null;
   description: string;
+  cautionNote: string | null;
+  cautionLevel: "info" | "warning" | null;
+  detected: boolean;
   defaultEnabled: boolean;
   enabled: boolean;
   overridden: boolean;
+  primaryTargetPath: string | null;
+  additionalTargetCount: number;
   targets: string[];
   include: string[];
   exclude: string[];
@@ -288,13 +293,84 @@ const CLEANER_CATEGORY_ORDER = [
   "Windows System",
   "Windows Metro Cache",
   "Web Browser Cache",
+  "Developer Tools & Runtimes",
+  "Communication & Media",
   "Other Applications",
   "Drivers",
 ];
 const SCAN_SUMMARY_TOAST_MS = 15_000;
 const MAP_NOTIFICATION_TOAST_MS = 8_000;
 const MAP_REFRESH_INTERVAL_MS = 180_000;
+const LEFT_SIDEBAR_REVEAL_DELAY_MS = 90;
+const LEFT_SIDEBAR_HIDE_DELAY_MS = 1_000;
+const LEFT_SIDEBAR_HOVER_BUFFER_PX = 16;
 const TOAST_FADE_MS = 340;
+const CLEANER_TOOLTIP_SHOW_DELAY_MS = 250;
+const CLEAN_PREVIEW_DETAILS_KEY = "coreclean.cleanPreviewDetails";
+
+function compactCleanerPath(path: string, width: number, measure: CanvasRenderingContext2D): string {
+  if (measure.measureText(path).width <= width) return path;
+  const parts = path.split("\\");
+  const leaf = parts.at(-1) ?? "";
+  // A UNC share is the root. Add whole directories back as space allows.
+  const rootParts = path.startsWith("\\\\") ? 4 : 1;
+  const root = parts.slice(0, rootParts).join("\\");
+  const compact = (prefix: number, suffix: number): string =>
+    `${parts.slice(0, prefix).join("\\")}\\...\\${parts.slice(suffix).join("\\")}`;
+  let suffix = parts.length - 1;
+  if (suffix > rootParts && measure.measureText(compact(rootParts, suffix)).width <= width) {
+    while (suffix > rootParts + 1 && measure.measureText(compact(rootParts, suffix - 1)).width <= width) {
+      suffix -= 1;
+    }
+    let prefix = rootParts;
+    while (prefix + 1 < suffix && measure.measureText(compact(prefix + 1, suffix)).width <= width) {
+      prefix += 1;
+    }
+    return compact(prefix, suffix);
+  }
+  if (parts.length > rootParts && measure.measureText(`…\\${leaf}`).width <= width) return `…\\${leaf}`;
+
+  // If the last component is too wide, keep its ending, including any extension or glob.
+  const characters = Array.from(leaf);
+  const tailPrefix = `${root}\\...\\…`;
+  const prefixForTail = parts.length > rootParts && measure.measureText(tailPrefix + characters.slice(-4).join("")).width <= width
+    ? tailPrefix : "…";
+  if (measure.measureText(prefixForTail).width > width) return "";
+  let start = 0;
+  let end = characters.length;
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    if (measure.measureText(prefixForTail + characters.slice(middle).join("")).width <= width) end = middle;
+    else start = middle + 1;
+  }
+  return prefixForTail + characters.slice(start).join("");
+}
+
+function cleanerCautionIcon(warning: boolean): SVGSVGElement {
+  const svgNs = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const shape = document.createElementNS(svgNs, "path");
+  shape.setAttribute("d", warning
+    ? "M7.1 2.5a1 1 0 0 1 1.8 0l5.5 9.7a1 1 0 0 1-.9 1.5h-11a1 1 0 0 1-.9-1.5z M8 6v3.2"
+    : "M14.4 8a6.4 6.4 0 1 1-12.8 0 6.4 6.4 0 0 1 12.8 0Z M8 7.7v3.5");
+  const dot = document.createElementNS(svgNs, "circle");
+  dot.setAttribute("cx", "8");
+  dot.setAttribute("cy", warning ? "11.4" : "5.1");
+  dot.setAttribute("r", "0.85");
+  dot.setAttribute("fill", "currentColor");
+  dot.setAttribute("stroke", "none");
+  svg.append(shape, dot);
+  return svg;
+}
 
 function formatSignedBytes(bytes: number): string {
   return `${bytes >= 0 ? "+" : "-"}${formatBytesHuman(Math.abs(bytes))}`;
@@ -448,9 +524,33 @@ class HudController {
   private readonly settingsSummaryLineEl: HTMLElement;
   private readonly scanRulesBtnEl: HTMLButtonElement;
   private readonly selectAllRulesBtnEl: HTMLButtonElement;
+  private readonly cleanerSelectionEl: HTMLFieldSetElement;
   private readonly selectNoneRulesBtnEl: HTMLButtonElement;
   private readonly resetRulesBtnEl: HTMLButtonElement;
   private settingsRules: CleanerRuleView[] = [];
+  private readonly showUninstalledAppsEl: HTMLInputElement;
+  private readonly uninstalledAppsLabelEl: HTMLElement;
+  private readonly cleanerRuleTooltipEl: HTMLElement;
+  private cleanerTooltipAnchor: HTMLElement | null = null;
+  private cleanerTooltipShowTimer = 0;
+  private readonly cleanerPathMeasure = document.createElement("canvas").getContext("2d");
+  private readonly cleanerPathObserver = new ResizeObserver((entries) => {
+    const measure = this.cleanerPathMeasure;
+    if (!measure) return;
+    for (const { target, contentRect } of entries) {
+      if (!(target instanceof HTMLElement) || !target.dataset.path || contentRect.width === 0) continue;
+      const style = getComputedStyle(target);
+      measure.font = `${style.fontSize} ${style.fontFamily}`;
+      const displayPath = compactCleanerPath(target.dataset.path, contentRect.width, measure);
+      target.textContent = displayPath;
+      const pathButton = target.parentElement;
+      if (!this.cleanerRuleTooltipEl.hidden && displayPath === target.dataset.path &&
+          pathButton && this.cleanerTooltipAnchor === pathButton &&
+          !pathButton.hasAttribute("data-has-additional-targets")) {
+        this.hideCleanerTooltip();
+      }
+    }
+  });
   private settingsScanStats = new Map<string, RuleCleanSummary>();
   private readonly collapsedCleanerGroups = new Set<string>();
   private readonly layoutStatusEl: HTMLElement;
@@ -524,6 +624,10 @@ class HudController {
     const closeDrawerBtnEl = document.getElementById("btn-drawer-close");
     const settingsDrawerEl = document.getElementById("settings-drawer");
     const closeSettingsBtnEl = document.getElementById("btn-settings-close");
+    const showUninstalledAppsEl = document.getElementById("show-uninstalled-apps");
+    const detailsCleanPreviewEl = document.getElementById("details-clean-preview");
+    const uninstalledAppsLabelEl = document.getElementById("uninstalled-apps-label");
+    const cleanerRuleTooltipEl = document.getElementById("cleaner-rule-tooltip");
     const refreshPreviewBtnEl = document.getElementById("btn-refresh-preview");
     const executeCleanBtnEl = document.getElementById("btn-execute-clean");
     const confirmCleanPanelEl = document.getElementById("confirm-clean-panel");
@@ -585,6 +689,7 @@ class HudController {
     const settingsSummaryLineEl = document.getElementById("settings-summary-line");
     const scanRulesBtnEl = document.getElementById("btn-scan-rules");
     const selectAllRulesBtnEl = document.getElementById("btn-select-all-rules");
+    const cleanerSelectionEl = document.getElementById("cleaner-selection");
     const selectNoneRulesBtnEl = document.getElementById("btn-select-none-rules");
     const resetRulesBtnEl = document.getElementById("btn-reset-rules");
     const layoutStatusEl = document.getElementById("layout-status");
@@ -610,6 +715,8 @@ class HudController {
       !(closeDrawerBtnEl instanceof HTMLButtonElement) ||
       !settingsDrawerEl ||
       !(closeSettingsBtnEl instanceof HTMLButtonElement) ||
+      !(showUninstalledAppsEl instanceof HTMLInputElement) || !uninstalledAppsLabelEl || !cleanerRuleTooltipEl ||
+      !(detailsCleanPreviewEl instanceof HTMLInputElement) ||
       !(refreshPreviewBtnEl instanceof HTMLButtonElement) ||
       !(executeCleanBtnEl instanceof HTMLButtonElement) ||
       !confirmCleanPanelEl ||
@@ -675,6 +782,7 @@ class HudController {
       !settingsSummaryLineEl ||
       !(scanRulesBtnEl instanceof HTMLButtonElement) ||
       !(selectAllRulesBtnEl instanceof HTMLButtonElement) ||
+      !(cleanerSelectionEl instanceof HTMLFieldSetElement) ||
       !(selectNoneRulesBtnEl instanceof HTMLButtonElement) ||
       !(resetRulesBtnEl instanceof HTMLButtonElement) ||
       !layoutStatusEl ||
@@ -698,6 +806,9 @@ class HudController {
     this.closeDrawerBtnEl = closeDrawerBtnEl;
     this.settingsDrawerEl = settingsDrawerEl;
     this.closeSettingsBtnEl = closeSettingsBtnEl;
+    this.showUninstalledAppsEl = showUninstalledAppsEl;
+    this.uninstalledAppsLabelEl = uninstalledAppsLabelEl;
+    this.cleanerRuleTooltipEl = cleanerRuleTooltipEl;
     this.refreshPreviewBtnEl = refreshPreviewBtnEl;
     this.executeCleanBtnEl = executeCleanBtnEl;
     this.confirmCleanPanelEl = confirmCleanPanelEl;
@@ -759,6 +870,7 @@ class HudController {
     this.settingsSummaryLineEl = settingsSummaryLineEl;
     this.scanRulesBtnEl = scanRulesBtnEl;
     this.selectAllRulesBtnEl = selectAllRulesBtnEl;
+    this.cleanerSelectionEl = cleanerSelectionEl;
     this.selectNoneRulesBtnEl = selectNoneRulesBtnEl;
     this.resetRulesBtnEl = resetRulesBtnEl;
     this.layoutStatusEl = layoutStatusEl;
@@ -787,6 +899,8 @@ class HudController {
       if (!this.settingsDrawerEl.hidden) {
         this.drawerEl.hidden = true;
         void this.refreshCleanerRules();
+      } else {
+        this.hideCleanerTooltip();
       }
     });
 
@@ -850,14 +964,32 @@ class HudController {
       void this.scanSettingsRules();
     });
     this.selectAllRulesBtnEl.addEventListener("click", () => {
-      void this.applyRuleEnabled(this.settingsRules, true, "");
+      void this.applyRuleEnabled(this.visibleCleanerRules(), true, "");
     });
     this.selectNoneRulesBtnEl.addEventListener("click", () => {
-      void this.applyRuleEnabled(this.settingsRules, false, "");
+      void this.applyRuleEnabled(this.visibleCleanerRules(), false, "");
     });
     this.resetRulesBtnEl.addEventListener("click", () => {
       void this.resetRuleOverride(null);
     });
+    this.showUninstalledAppsEl.addEventListener("change", () => this.renderCleanerRules(this.settingsRules));
+    try {
+      detailsCleanPreviewEl.checked = localStorage.getItem(CLEAN_PREVIEW_DETAILS_KEY) === "true";
+    } catch {
+      detailsCleanPreviewEl.checked = false;
+    }
+    this.drawerEl.toggleAttribute("data-show-details", detailsCleanPreviewEl.checked);
+    detailsCleanPreviewEl.addEventListener("change", () => {
+      const showDetails = detailsCleanPreviewEl.checked;
+      this.drawerEl.toggleAttribute("data-show-details", showDetails);
+      try {
+        localStorage.setItem(CLEAN_PREVIEW_DETAILS_KEY, String(showDetails));
+      } catch {
+        // The setting still applies for this session if storage is unavailable.
+      }
+    });
+    this.groupsEl.addEventListener("scroll", () => this.hideCleanerTooltip());
+    this.settingsDrawerEl.addEventListener("scroll", () => this.hideCleanerTooltip());
     const windowHandle = getCurrentWindow();
     minimizeWindowBtn.addEventListener("click", () => {
       void windowHandle.minimize().catch((error: unknown) => {
@@ -901,6 +1033,7 @@ class HudController {
     window.addEventListener("resize", () => {
       this.closeContextMenu();
       this.scrollBreadcrumbToEnd();
+      this.positionCleanerTooltip();
     });
     this.breadcrumbEl.addEventListener(
       "wheel",
@@ -1030,6 +1163,7 @@ class HudController {
     });
     this.closeSettingsBtnEl.addEventListener("click", () => {
       this.settingsDrawerEl.hidden = true;
+      this.hideCleanerTooltip();
     });
 
     this.mapRefreshTimerId = window.setInterval(() => {
@@ -1561,9 +1695,13 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     this.indexSelectionRevision++;
     this.pendingMapNotificationChanges = 0;
     this.scanBaselineReady = ready;
+    this.cleanBtnEl.hidden = !ready;
     this.fullRescanRequired = false;
     if (!ready) {
       this.dismissMapToast();
+      this.lastDryRunReport = null;
+      this.confirmCleanPanelEl.hidden = true;
+      this.drawerEl.hidden = true;
     }
   }
 
@@ -1620,7 +1758,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       return;
     }
     if (!this.lastDryRunReport || !this.lastDryRunReport.plan_token) {
-      this.setStatus("Run a fresh Dry-Run Preview before confirming cleanup.", false);
+      this.setStatus("Run a fresh Clean Preview before confirming cleanup.", false);
       return;
     }
     const files = this.lastDryRunReport.total_matched_files.toLocaleString("en-US");
@@ -1651,7 +1789,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       for (const entry of entries) {
         const row = document.createElement("details");
         row.className = "audit-row";
-        const mode = entry.dry_run ? "Dry-Run" : "Executed";
+        const mode = entry.dry_run ? "Clean Preview" : "Executed";
         const summary = document.createElement("span");
         summary.className = "audit-summary";
         summary.textContent =
@@ -1758,15 +1896,15 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
 
     const volume = this.volumeSelectEl.value || "C:\\";
+    this.setScanBaselineReady(false);
     this.setBusyState(true);
-    this.dismissMapToast();
     this.scanStartHandler?.();
     this.setStatus(`Scanning ${volume} via raw NTFS $MFT...`, true);
 
     try {
       const summary = await invoke<ScanSummary>("scan_volume", { volume });
       await startDiskMonitor(volume, this);
-      this.setScanBaselineReady(true);
+      this.setScanBaselineReady(this.currentVolume().toLowerCase() === volume.toLowerCase());
       this.rootPathHandler?.(summary.volume);
       this.scanCompleteHandler?.(summary.volume);
       this.setReclaimableTotal(null);
@@ -1802,7 +1940,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
 
     this.lastDryRunReport = null;
     this.setBusyState(true);
-    this.setStatus("Evaluating deterministic TOML cleaner rules (Dry-Run)...", true);
+    this.setStatus("Preparing Clean Preview...", true);
 
     try {
       const report = await invoke<CleanReport>("preview_clean", {
@@ -1829,7 +1967,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     const planToken = this.lastDryRunReport?.plan_token;
     if (!planToken) {
-      this.setStatus("Run a fresh Dry-Run Preview before confirming cleanup.", false);
+      this.setStatus("Run a fresh Clean Preview before confirming cleanup.", false);
       return;
     }
 
@@ -1862,13 +2000,14 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     this.renderCleanReport(report);
     this.settingsDrawerEl.hidden = true;
+    this.hideCleanerTooltip();
     this.drawerEl.hidden = false;
     this.confirmCleanPanelEl.hidden = true;
     this.refreshVisibleScanDiff();
 
     if (report.dry_run) {
       this.setStatus(
-        `Dry-Run: ${report.total_matched_files.toLocaleString("en-US")} files (${formatBytesHuman(report.total_bytes_targeted)}) ready`,
+        `Clean Preview: ${report.total_matched_files.toLocaleString("en-US")} files (${formatBytesHuman(report.total_bytes_targeted)}) ready`,
         true
       );
     } else {
@@ -2017,7 +2156,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
   }
 
   private refreshVisibleScanDiff(): void {
-    if (this.scanDiffPanelEl.open && !this.drawerEl.hidden) {
+    if (this.scanDiffPanelEl.open && !this.drawerEl.hidden && this.drawerEl.hasAttribute("data-show-details")) {
       void this.refreshScanDiff();
     }
   }
@@ -2353,9 +2492,14 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
   }
 
   private renderCleanerRules(rules: CleanerRuleView[]): void {
+    this.hideCleanerTooltip();
+    this.cleanerPathObserver.disconnect();
     this.settingsRules = rules;
+    const hiddenApps = new Set(rules.filter((rule) => !rule.detected).map((rule) => rule.group ?? rule.category));
+    const hiddenCount = this.showUninstalledAppsEl.checked ? 0 : hiddenApps.size;
+    this.uninstalledAppsLabelEl.textContent = `Show uninstalled apps (${hiddenCount} hidden)`;
     const grouped = new Map<string, CleanerRuleView[]>();
-    for (const rule of rules) {
+    for (const rule of this.visibleCleanerRules()) {
       const bucket = grouped.get(rule.category);
       if (bucket) {
         bucket.push(rule);
@@ -2376,6 +2520,10 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     this.groupsEl.replaceChildren(fragment);
     this.updateCleanerSummary();
+  }
+
+  private visibleCleanerRules(): CleanerRuleView[] {
+    return this.showUninstalledAppsEl.checked ? this.settingsRules : this.settingsRules.filter((rule) => rule.detected);
   }
 
   private createCleanerGroup(category: string, rules: CleanerRuleView[]): HTMLElement {
@@ -2409,8 +2557,9 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       return section;
     }
     for (const [group, groupRules] of groups) {
+      const notInSystem = this.showUninstalledAppsEl.checked && groupRules.every((rule) => !rule.detected);
       body.appendChild(
-        this.createCleanerBranch(group, groupRules, groupRules, `category:${category}:group:${group}`, true)
+        this.createCleanerBranch(group, groupRules, groupRules, `category:${category}:group:${group}`, true, notInSystem)
       );
     }
     return section;
@@ -2421,7 +2570,8 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     childRules: CleanerRuleView[],
     scopeRules: CleanerRuleView[],
     collapseKey: string,
-    nested: boolean
+    nested: boolean,
+    notInSystem = false
   ): HTMLElement {
     const section = document.createElement("section");
     section.className = nested ? "clean-group clean-group--sub" : "clean-group";
@@ -2442,6 +2592,12 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     name.className = "clean-group-name";
     name.textContent = title;
     toggle.append(chevron, name);
+    if (notInSystem) {
+      const availability = document.createElement("span");
+      availability.className = "clean-group-availability";
+      availability.textContent = "(Not in system)";
+      toggle.appendChild(availability);
+    }
     toggle.addEventListener("click", () => {
       const nextCollapsed = section.dataset.collapsed !== "true";
       section.dataset.collapsed = nextCollapsed ? "true" : "false";
@@ -2480,9 +2636,10 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
   }
 
   private createCleanerItem(rule: CleanerRuleView): HTMLElement {
-    const row = document.createElement("label");
+    const row = document.createElement("div");
     row.className = "clean-item";
-    row.title = rule.description;
+    const choice = document.createElement("label");
+    choice.className = "clean-item-choice";
     if (!rule.enabled) {
       row.classList.add("is-off");
     }
@@ -2492,7 +2649,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     enable.className = "clean-check";
     enable.checked = rule.enabled;
     enable.addEventListener("change", () => {
-      void this.setRuleEnabled(rule, enable.checked);
+      void this.applyRuleEnabled([rule], enable.checked, "");
     });
 
     const name = document.createElement("span");
@@ -2503,8 +2660,118 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     stat.className = "clean-item-stat";
     stat.textContent = this.cleanerItemStat(rule);
 
-    row.append(enable, name, stat);
+    choice.append(enable, name, stat);
+    row.appendChild(choice);
+    const path = document.createElement("button");
+    path.type = "button";
+    path.className = "clean-item-path";
+    path.setAttribute("aria-label", `Target paths for ${rule.name}`);
+    path.toggleAttribute("data-has-additional-targets", rule.additionalTargetCount > 0);
+    const pathText = document.createElement("span");
+    pathText.className = "clean-item-path-text";
+    pathText.textContent = rule.primaryTargetPath ?? "No file path";
+    path.appendChild(pathText);
+    if (rule.primaryTargetPath) {
+      pathText.dataset.path = rule.primaryTargetPath;
+      this.cleanerPathObserver.observe(pathText);
+      this.bindCleanerTooltip(path, rule.targets.join("\n"), () =>
+        rule.additionalTargetCount > 0 || pathText.textContent !== rule.primaryTargetPath);
+    } else {
+      path.disabled = true;
+    }
+    if (rule.additionalTargetCount > 0) {
+      const extra = document.createElement("span");
+      extra.textContent = `+${rule.additionalTargetCount}`;
+      path.appendChild(extra);
+    }
+    row.appendChild(path);
+
+    const cautionSlot = document.createElement("span");
+    cautionSlot.className = "clean-item-caution-slot";
+    if (rule.cautionNote && rule.cautionLevel) {
+      const warning = rule.cautionLevel === "warning";
+      const info = document.createElement("button");
+      info.type = "button";
+      info.className = `clean-item-caution clean-item-caution--${rule.cautionLevel}`;
+      info.setAttribute("aria-label", `${warning ? "Not recommended" : "Information"}: ${rule.name}`);
+      info.appendChild(cleanerCautionIcon(warning));
+      this.bindCleanerTooltip(info, warning ? `Not recommended by default. ${rule.cautionNote}` : rule.cautionNote);
+      cautionSlot.appendChild(info);
+    }
+    row.appendChild(cautionSlot);
     return row;
+  }
+
+  private bindCleanerTooltip(anchor: HTMLButtonElement, text: string, shouldShowPaths?: () => boolean): void {
+    const tooltip = this.cleanerRuleTooltipEl;
+    const scheduleShow = (): void => {
+      if (this.cleanerTooltipAnchor === anchor) return;
+      this.hideCleanerTooltip();
+      this.cleanerTooltipAnchor = anchor;
+      this.cleanerTooltipShowTimer = window.setTimeout(() => {
+        this.cleanerTooltipShowTimer = 0;
+        if (shouldShowPaths && !shouldShowPaths()) {
+          this.hideCleanerTooltip();
+          return;
+        }
+        anchor.setAttribute("aria-describedby", tooltip.id);
+        tooltip.textContent = text;
+        tooltip.classList.toggle("cleaner-rule-tooltip--paths", Boolean(shouldShowPaths));
+        this.positionCleanerTooltip();
+        tooltip.scrollTop = 0;
+      }, CLEANER_TOOLTIP_SHOW_DELAY_MS);
+    };
+    const hide = (): void => {
+      if (this.cleanerTooltipAnchor === anchor) this.hideCleanerTooltip();
+    };
+    anchor.addEventListener("mouseenter", scheduleShow);
+    anchor.addEventListener("focusin", scheduleShow);
+    anchor.addEventListener("mouseleave", hide);
+    anchor.addEventListener("focusout", hide);
+    anchor.addEventListener("keydown", (event) => {
+      if (this.cleanerTooltipAnchor !== anchor) return;
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        this.hideCleanerTooltip();
+      } else if (shouldShowPaths && !tooltip.hidden && ["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(event.key)) {
+        event.preventDefault();
+        const distance = event.key.startsWith("Page") ? tooltip.clientHeight : 24;
+        tooltip.scrollTop += event.key.endsWith("Down") ? distance : -distance;
+      }
+    });
+  }
+
+  private hideCleanerTooltip(): void {
+    window.clearTimeout(this.cleanerTooltipShowTimer);
+    this.cleanerTooltipShowTimer = 0;
+    this.cleanerTooltipAnchor?.removeAttribute("aria-describedby");
+    this.cleanerTooltipAnchor = null;
+    this.cleanerRuleTooltipEl.hidden = true;
+  }
+
+  private positionCleanerTooltip(): void {
+    if (this.cleanerTooltipShowTimer !== 0) return;
+    const anchor = this.cleanerTooltipAnchor;
+    if (!anchor?.isConnected || this.settingsDrawerEl.hidden) {
+      this.hideCleanerTooltip();
+      return;
+    }
+    const button = anchor.getBoundingClientRect();
+    const list = this.groupsEl.getBoundingClientRect();
+    const modal = this.settingsDrawerEl.getBoundingClientRect();
+    const left = Math.max(0, modal.left) + 8;
+    const right = Math.min(window.innerWidth, modal.right) - 8;
+    const top = Math.max(0, modal.top) + 8;
+    const bottom = Math.min(window.innerHeight, modal.bottom) - 8;
+    const tooltip = this.cleanerRuleTooltipEl;
+    tooltip.hidden = button.bottom <= Math.max(top, list.top) || button.top >= Math.min(bottom, list.bottom);
+    if (tooltip.hidden) return;
+    tooltip.style.maxWidth = `${Math.min(320, right - left)}px`;
+    tooltip.style.maxHeight = `${bottom - top}px`;
+    const { width, height } = tooltip.getBoundingClientRect();
+    const above = button.top - height - 6;
+    tooltip.style.left = `${Math.max(left, Math.min(button.right - width, right - width))}px`;
+    tooltip.style.top = `${above >= top ? above : Math.max(top, Math.min(button.bottom + 6, bottom - height))}px`;
   }
 
   private cleanerItemStat(rule: CleanerRuleView): string {
@@ -2538,17 +2805,18 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     if (files === 0) {
       return `${itemLabel} · Clean`;
     }
-    return `${formatBytesHuman(bytes)} · ${files.toLocaleString("en-US")} files`;
+    return `${itemLabel} · ${formatBytesHuman(bytes)} · ${files.toLocaleString("en-US")} files`;
   }
 
   private updateCleanerSummary(): void {
-    const total = this.settingsRules.length;
-    const enabled = this.settingsRules.filter((rule) => rule.enabled).length;
+    const rules = this.visibleCleanerRules();
+    const total = rules.length;
+    const enabled = rules.filter((rule) => rule.enabled).length;
     let text = `${enabled} of ${total} items selected · changes are saved instantly.`;
     if (this.settingsScanStats.size > 0) {
       let files = 0;
       let bytes = 0;
-      for (const rule of this.settingsRules) {
+      for (const rule of rules) {
         const summary = this.settingsScanStats.get(rule.ruleId);
         if (!summary) {
           continue;
@@ -2556,25 +2824,9 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
         files += summary.matched_files;
         bytes += summary.bytes_targeted;
       }
-      text = `${enabled} of ${total} items selected · ${files.toLocaleString("en-US")} files · ${formatBytesHuman(bytes)} reclaimable.`;
+      text += ` ${files.toLocaleString("en-US")} files · ${formatBytesHuman(bytes)} reclaimable.`;
     }
     this.settingsSummaryLineEl.textContent = text;
-  }
-
-  private async setRuleEnabled(rule: CleanerRuleView, enabled: boolean): Promise<void> {
-    if (!("__TAURI_INTERNALS__" in window)) {
-      return;
-    }
-    try {
-      await this.saveRuleEnabled(rule.ruleId, enabled);
-      rule.enabled = enabled;
-      rule.overridden = true;
-      this.renderCleanerRules(this.settingsRules);
-      this.setStatus(`${rule.name} ${enabled ? "enabled" : "ignored"}.`, true);
-    } catch (error) {
-      this.setStatus(`Could not update ${rule.name}: ${String(error)}`, false);
-      this.renderCleanerRules(this.settingsRules);
-    }
   }
 
   private async applyRuleEnabled(
@@ -2589,14 +2841,14 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     if (pending.length === 0) {
       return;
     }
+    this.cleanerSelectionEl.disabled = true;
     try {
       // Sequential writes: every override shares one SQLite file, so parallel saves can collide.
       for (const rule of pending) {
-        await this.saveRuleEnabled(rule.ruleId, enabled);
+        await this.saveRuleEnabled(rule, enabled);
         rule.enabled = enabled;
         rule.overridden = true;
       }
-      this.renderCleanerRules(this.settingsRules);
       const suffix = label ? ` in ${label}` : "";
       this.setStatus(
         `${enabled ? "Enabled" : "Ignored"} ${pending.length} item${pending.length === 1 ? "" : "s"}${suffix}.`,
@@ -2604,19 +2856,21 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       );
     } catch (error) {
       this.setStatus(`Could not update the cleaner selection: ${String(error)}`, false);
+    } finally {
       this.renderCleanerRules(this.settingsRules);
+      this.cleanerSelectionEl.disabled = false;
     }
   }
 
-  private async saveRuleEnabled(ruleId: string, enabled: boolean): Promise<void> {
+  private async saveRuleEnabled(rule: CleanerRuleView, enabled: boolean): Promise<void> {
     const entry: RuleOverride = {
-      ruleId,
+      ruleId: rule.ruleId,
       enabled,
-      include: [],
-      exclude: [],
-      minSizeBytes: null,
-      maxSizeBytes: null,
-      minAgeDays: null,
+      include: rule.include,
+      exclude: rule.exclude,
+      minSizeBytes: rule.minSizeBytes,
+      maxSizeBytes: rule.maxSizeBytes,
+      minAgeDays: rule.minAgeDays,
     };
     await invoke<RuleOverride>("save_cleaner_rule_override", { entry });
     this.lastDryRunReport = null;
@@ -2631,7 +2885,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       this.setStatus("Wait for the current task to finish before scanning.", false);
       return;
     }
-    const selected = this.settingsRules.filter((rule) => rule.enabled).map((rule) => rule.ruleId);
+    const selected = this.visibleCleanerRules().filter((rule) => rule.enabled).map((rule) => rule.ruleId);
     if (selected.length === 0) {
       this.setStatus("Select at least one item to scan.", false);
       return;
@@ -2639,7 +2893,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     this.lastDryRunReport = null;
     this.confirmCleanPanelEl.hidden = true;
     this.setBusyState(true);
-    this.setStatus("Scanning the selected cleaner locations (Dry-Run)...", true);
+    this.setStatus("Scanning the selected cleaner locations for the Clean Preview...", true);
     try {
       const report = await invoke<CleanReport>("preview_clean", {
         options: {
@@ -2664,6 +2918,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     if (!("__TAURI_INTERNALS__" in window)) {
       return;
     }
+    this.cleanerSelectionEl.disabled = true;
     try {
       const removed = await invoke<number>("reset_cleaner_rule_override", { ruleId });
       this.lastDryRunReport = null;
@@ -2677,6 +2932,8 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       await this.refreshCleanerRules();
     } catch (error) {
       this.setStatus(`Could not reset the rule override: ${String(error)}`, false);
+    } finally {
+      this.cleanerSelectionEl.disabled = false;
     }
   }
 
@@ -2707,8 +2964,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
 
   private renderCleanReport(report: CleanReport): void {
     const metricsFrag = document.createDocumentFragment();
-    const cells: Array<[string, string]> = [
-      ["Mode", report.dry_run ? "Dry-Run Preview" : "Executed"],
+    const cells: Array<[label: string, value: string, detail?: true]> = [
       ["Matched Files", report.total_matched_files.toLocaleString("en-US")],
       [
         report.dry_run ? "Reclaimable" : "Freed Space",
@@ -2716,19 +2972,23 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
           report.dry_run ? report.total_bytes_targeted : report.total_bytes_freed
         ),
       ],
+      ["Mode", report.dry_run ? "Clean Preview" : "Executed", true],
       [
         "Locked / Failed / Blocked",
         `${report.total_skipped_locked} / ${report.total_failed} / ${report.total_blocked_safelist}`,
+        true,
       ],
       [
         "Identity Verified / Rejected",
         `${report.total_identity_verified.toLocaleString("en-US")} / ${report.total_identity_mismatches.toLocaleString("en-US")}`,
+        true,
       ],
     ];
 
-    for (const [label, val] of cells) {
+    for (const [label, val, detail] of cells) {
       const cell = document.createElement("div");
       cell.className = "metric-cell";
+      cell.toggleAttribute("data-preview-detail", detail === true);
       const labelEl = document.createElement("span");
       labelEl.className = "metric-label";
       labelEl.textContent = label;
@@ -2754,12 +3014,16 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
 
       const metaEl = document.createElement("span");
       metaEl.className = "rule-meta";
-      metaEl.textContent =
-        `${rule.matched_files.toLocaleString("en-US")} files · ${rule.skipped_locked} locked/process guarded · ` +
+      metaEl.textContent = `${rule.matched_files.toLocaleString("en-US")} ${rule.matched_files === 1 ? "file" : "files"}`;
+      const detailEl = document.createElement("span");
+      detailEl.className = "rule-meta";
+      detailEl.setAttribute("data-preview-detail", "");
+      detailEl.textContent =
+        `${rule.skipped_locked} locked/process guarded · ` +
         `${rule.failed} failed · ${rule.blocked_safelist} safelist blocked · ` +
         `${rule.identity_verified} identity verified · ${rule.identity_mismatches} identity rejected`;
 
-      info.append(nameEl, metaEl);
+      info.append(nameEl, metaEl, detailEl);
 
       const sizeEl = document.createElement("span");
       sizeEl.className = "rule-size";
@@ -2772,12 +3036,14 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     if (report.issue_items.length > 0) {
       const heading = document.createElement("h3");
       heading.className = "issue-heading";
+      heading.setAttribute("data-preview-detail", "");
       heading.textContent =
         "Locked, process-guarded, identity-rejected, and failed items";
       rulesFrag.appendChild(heading);
       for (const item of report.issue_items.slice(0, 40)) {
         const row = document.createElement("div");
         row.className = "issue-row";
+        row.setAttribute("data-preview-detail", "");
         const path = document.createElement("span");
         path.className = "issue-path";
         path.textContent = item.path;
@@ -2790,6 +3056,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       if (report.issue_items.length > 40) {
         const more = document.createElement("p");
         more.className = "issue-more";
+        more.setAttribute("data-preview-detail", "");
         more.textContent =
           `${report.issue_items.length - 40} additional item details are preserved in SQLite audit history.`;
         rulesFrag.appendChild(more);
@@ -2838,9 +3105,108 @@ async function startDiskMonitor(volume: string, hud: HudController): Promise<voi
   }
 }
 
+function bindLeftSidebar(sidebar: HTMLElement, titlebar: HTMLElement): () => void {
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  const capturedPointers = new Set<number>();
+  let pointer: { x: number; y: number } | null = null;
+  let revealTimer: number | undefined;
+  let hideTimer: number | undefined;
+
+  const clearRevealTimer = (): void => {
+    if (revealTimer === undefined) return;
+    window.clearTimeout(revealTimer);
+    revealTimer = undefined;
+  };
+
+  const clearHideTimer = (): void => {
+    if (hideTimer === undefined) return;
+    window.clearTimeout(hideTimer);
+    hideTimer = undefined;
+  };
+
+  const isPinnedOpen = (): boolean =>
+    capturedPointers.size > 0 || sidebar.matches(":focus-within");
+
+  const pointerIsInHoverArea = (): boolean => {
+    if (!pointer) return false;
+    const bounds = sidebar.getBoundingClientRect();
+    const buffer = LEFT_SIDEBAR_HOVER_BUFFER_PX;
+    return pointer.x >= bounds.left - buffer && pointer.x <= bounds.right + buffer &&
+      pointer.y >= Math.max(titlebar.getBoundingClientRect().bottom, bounds.top - buffer) &&
+      pointer.y <= bounds.bottom + buffer;
+  };
+
+  const updateVisibility = (): void => {
+    if (signal.aborted) return;
+    if (isPinnedOpen()) {
+      clearHideTimer();
+      clearRevealTimer();
+      sidebar.classList.add("is-revealed");
+      return;
+    }
+    const isRevealed = sidebar.classList.contains("is-revealed");
+    if (pointerIsInHoverArea()) {
+      clearHideTimer();
+      if (!isRevealed && revealTimer === undefined) {
+        revealTimer = window.setTimeout(() => {
+          revealTimer = undefined;
+          if (pointerIsInHoverArea()) sidebar.classList.add("is-revealed");
+        }, LEFT_SIDEBAR_REVEAL_DELAY_MS);
+      }
+      return;
+    }
+    clearRevealTimer();
+    if (hideTimer === undefined && isRevealed) {
+      hideTimer = window.setTimeout(() => {
+        hideTimer = undefined;
+        if (!isPinnedOpen() && !pointerIsInHoverArea()) sidebar.classList.remove("is-revealed");
+      }, LEFT_SIDEBAR_HIDE_DELAY_MS);
+    }
+  };
+
+  const updatePosition = (): void => {
+    sidebar.style.setProperty("--side-rail-top", `${Math.ceil(titlebar.getBoundingClientRect().bottom) + 6}px`);
+    updateVisibility();
+  };
+  const headerObserver = new ResizeObserver(updatePosition);
+  headerObserver.observe(titlebar);
+  updatePosition();
+
+  const leaveWorkspace = (): void => {
+    pointer = null;
+    updateVisibility();
+  };
+  document.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "touch") return;
+    pointer = { x: event.clientX, y: event.clientY };
+    updateVisibility();
+  }, { capture: true, passive: true, signal });
+  document.documentElement.addEventListener("pointerleave", leaveWorkspace, { signal });
+  window.addEventListener("blur", leaveWorkspace, { signal });
+  window.addEventListener("resize", updatePosition, { signal });
+  sidebar.addEventListener("focusin", updateVisibility, { signal });
+  sidebar.addEventListener("focusout", () => queueMicrotask(updateVisibility), { signal });
+  sidebar.addEventListener("gotpointercapture", (event) => {
+    capturedPointers.add(event.pointerId);
+    updateVisibility();
+  }, { capture: true, signal });
+  sidebar.addEventListener("lostpointercapture", (event) => {
+    capturedPointers.delete(event.pointerId);
+    updateVisibility();
+  }, { capture: true, signal });
+
+  return () => {
+    listeners.abort();
+    headerObserver.disconnect();
+    clearRevealTimer();
+    clearHideTimer();
+  };
+}
+
 function bootstrap(): void {
   const versionBadge = document.getElementById("version-badge");
-  if (versionBadge) versionBadge.textContent = `Version ${appVersion.split(".").slice(0, 2).join(".")}`;
+  if (versionBadge) versionBadge.textContent = `Version ${appVersion}`;
   document.title = `CoreClean v${appVersion}`;
   document.addEventListener("contextmenu", (event) => {
     event.preventDefault();
@@ -2850,6 +3216,10 @@ function bootstrap(): void {
   if (!(canvas instanceof HTMLCanvasElement) || !(labelCanvas instanceof HTMLCanvasElement)) {
     throw new Error("Silicon viewport or text overlay canvas was not found.");
   }
+
+  const sidebar = document.getElementById("side-rail");
+  const titlebar = document.querySelector<HTMLElement>(".titlebar");
+  const stopSidebar = sidebar && titlebar ? bindLeftSidebar(sidebar, titlebar) : undefined;
 
   const hud = new HudController();
   const renderer = new SiliconGridRenderer({
@@ -2939,18 +3309,6 @@ function bootstrap(): void {
 
   renderer.start();
   void hydrateVolumes(hud);
-  const titlebar = document.querySelector<HTMLElement>(".titlebar");
-  if (titlebar) {
-    const syncTitlebarHeight = (): void => {
-      document.documentElement.style.setProperty(
-        "--titlebar-height",
-        `${titlebar.getBoundingClientRect().height}px`
-      );
-    };
-    const titlebarObserver = new ResizeObserver(syncTitlebarHeight);
-    titlebarObserver.observe(titlebar);
-    syncTitlebarHeight();
-  }
   let telemetryPollBusy = false;
   const telemetryPollId = window.setInterval(async () => {
     if (telemetryPollBusy || !("__TAURI_INTERNALS__" in window)) {
@@ -2982,6 +3340,7 @@ function bootstrap(): void {
   }
 
   window.addEventListener("beforeunload", () => {
+    stopSidebar?.();
     hud.dispose();
     renderer.dispose();
     window.clearInterval(telemetryPollId);

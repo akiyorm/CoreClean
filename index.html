@@ -51,10 +51,11 @@
           <button
             id="btn-clean"
             type="button"
-            class="hud-btn hud-btn-danger"
-            title="Preview reclaimable junk files via deterministic TOML rules (Dry-Run first)"
+            class="hud-btn hud-btn-clean"
+            title="Open Clean Preview"
+            hidden
           >
-            Dry-Run Preview
+            Clean
           </button>
 
           <div class="index-search" role="search">
@@ -98,8 +99,7 @@
           </div>
         </header>
 
-        <div class="side-rail-trigger" aria-hidden="true"></div>
-        <aside class="side-rail" aria-label="Map navigation, category filters, and disk telemetry">
+        <aside id="side-rail" class="side-rail" aria-label="Map navigation, category filters, and disk telemetry">
           <button id="btn-up-folder" type="button" class="hud-btn rail-up-button" disabled>
             Up / Back
           </button>
@@ -219,20 +219,19 @@
         id="clean-drawer"
         class="clean-drawer"
         hidden
-        aria-label="Deterministic Cleaner Preview"
+        aria-labelledby="clean-preview-title"
       >
         <div class="drawer-header">
-          <div class="drawer-title-group">
-            <span class="drawer-badge">DRY-RUN PREVIEW</span>
-            <h2 class="drawer-title">Deterministic System Cleaner</h2>
-          </div>
+          <h2 id="clean-preview-title" class="drawer-badge clean-preview-title">Clean Preview</h2>
           <button
             id="btn-drawer-close"
             type="button"
-            class="hud-btn"
-            aria-label="Close Cleaner Preview"
+            class="hud-btn drawer-close-btn"
+            aria-label="Close"
           >
-            Close
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="m4 4 8 8m0-8-8 8"/>
+            </svg>
           </button>
         </div>
 
@@ -249,7 +248,7 @@
           </div>
         </div>
 
-        <details id="duplicate-panel" class="audit-panel">
+        <details id="duplicate-panel" class="audit-panel" data-preview-detail>
           <summary>Duplicate Files</summary>
           <div class="audit-header">
             <span class="audit-note">
@@ -269,7 +268,7 @@
           <div id="dup-list" class="scan-diff-list"></div>
         </details>
 
-        <details id="scan-diff-panel" class="audit-panel">
+        <details id="scan-diff-panel" class="audit-panel" data-preview-detail>
           <summary>Scan Comparison</summary>
           <div class="audit-header">
             <span class="audit-note">
@@ -284,7 +283,7 @@
           <div id="scan-diff-list" class="scan-diff-list"></div>
         </details>
 
-        <details id="audit-history-panel" class="audit-panel">
+        <details id="audit-history-panel" class="audit-panel" data-preview-detail>
           <summary>SQLite Audit History</summary>
           <div class="audit-header">
             <span class="audit-note">Recent cleaner runs and process-guard outcomes</span>
@@ -294,7 +293,7 @@
         </details>
 
         <div class="drawer-footer">
-          <div class="drawer-notes">
+          <div class="drawer-notes" data-preview-detail>
             <span class="drawer-safelist-note">
               Protected by Compile-Time Hardcoded Safelist (System32, WinSxS, Program Files, $MFT)
             </span>
@@ -320,19 +319,25 @@
         <div id="volume-health-detail" class="settings-summary settings-summary-line" role="status"></div>
       </dialog>
 
-      <aside id="settings-drawer" class="clean-drawer settings-drawer" hidden aria-label="Cleaner Settings">
+      <aside id="settings-drawer" class="clean-drawer settings-drawer cleaner-settings" hidden aria-label="Cleaner Settings">
         <div class="drawer-header">
           <div class="drawer-title-group">
             <span class="drawer-badge drawer-badge-settings">SETTINGS</span>
             <h2 class="drawer-title">Cleaner Settings</h2>
           </div>
+          <label class="cleaner-app-filter">
+            <input id="show-uninstalled-apps" type="checkbox" class="clean-check" />
+            <span id="uninstalled-apps-label">Show uninstalled apps (0 hidden)</span>
+          </label>
           <button
             id="btn-settings-close"
             type="button"
-            class="hud-btn"
-            aria-label="Close Cleaner Settings"
+            class="hud-btn drawer-close-btn"
+            aria-label="Close"
           >
-            Close
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="m4 4 8 8m0-8-8 8"/>
+            </svg>
           </button>
         </div>
 
@@ -341,31 +346,28 @@
           <span id="settings-summary-line" class="settings-summary-line">
             Choose the locations the cleaner may scan and remove.
           </span>
+          <label class="cleaner-app-filter">
+            <input id="details-clean-preview" type="checkbox" class="clean-check" />
+            <span>Details clean preview</span>
+          </label>
         </div>
 
-        <div class="settings-toolbar">
-          <button id="btn-scan-rules" type="button" class="hud-btn hud-btn-primary">
-            Scan Selected
-          </button>
-          <div class="diff-actions">
-            <button id="btn-select-all-rules" type="button" class="hud-btn">Select All</button>
-            <button id="btn-select-none-rules" type="button" class="hud-btn">Select None</button>
-            <button id="btn-reset-rules" type="button" class="hud-btn">Reset Defaults</button>
+        <fieldset id="cleaner-selection" class="cleaner-selection" aria-label="Cleaner selection">
+          <div class="settings-toolbar">
+            <button id="btn-scan-rules" type="button" class="hud-btn hud-btn-primary">Scan Selected</button>
+            <div class="diff-actions">
+              <button id="btn-select-all-rules" type="button" class="hud-btn" aria-describedby="cleaner-opt-in-note">Select All</button>
+              <button id="btn-select-none-rules" type="button" class="hud-btn">Select None</button>
+              <button id="btn-reset-rules" type="button" class="hud-btn">Reset Defaults</button>
+            </div>
           </div>
-        </div>
-
-        <div
-          id="cleaner-groups"
-          class="clean-groups"
-          role="group"
-          aria-label="Cleaner categories and items"
-        ></div>
-
-        <p class="settings-footnote">
-          Changes are saved instantly. Every cleanup still runs through the Dry-Run preview and the
-          compile-time safelist.
-        </p>
+          <p id="cleaner-opt-in-note" class="settings-footnote">
+            Select All includes opt-in items such as cookies and history. Review the Clean Preview before confirming cleanup.
+          </p>
+          <div id="cleaner-groups" class="clean-groups" role="group" aria-label="Cleaner categories and items"></div>
+        </fieldset>
       </aside>
+      <div id="cleaner-rule-tooltip" class="cleaner-rule-tooltip" role="tooltip" hidden></div>
 
       <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="CoreClean Context Menu" hidden>
         <div class="context-menu-heading">CoreClean Context Menu</div>

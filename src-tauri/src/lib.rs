@@ -1062,8 +1062,10 @@ mod app_runtime {
     }
 
     #[tauri::command]
-    fn get_cleaner_rules() -> Result<Vec<cleaner::CleanerRuleView>, String> {
-        cleaner::list_rule_views(None, None)
+    async fn get_cleaner_rules() -> Result<Vec<cleaner::CleanerRuleView>, String> {
+        tauri::async_runtime::spawn_blocking(|| cleaner::list_rule_views(None, None))
+            .await
+            .map_err(|error| format!("Could not read cleaner settings: {error}"))?
     }
 
     #[tauri::command]

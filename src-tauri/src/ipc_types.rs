@@ -5,6 +5,38 @@ pub const APP_NAME: &str = "CoreClean";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_TITLE: &str = concat!("CoreClean v", env!("CARGO_PKG_VERSION"));
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanerCautionLevel {
+    Info,
+    Warning,
+}
+
+/// One cleaner rule and its effective selection, scope, and application presence.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanerRuleView {
+    pub rule_id: String,
+    pub name: String,
+    pub category: String,
+    pub group: Option<String>,
+    pub description: String,
+    pub caution_note: Option<String>,
+    pub caution_level: Option<CleanerCautionLevel>,
+    pub detected: bool,
+    pub default_enabled: bool,
+    pub enabled: bool,
+    pub overridden: bool,
+    pub primary_target_path: Option<String>,
+    pub additional_target_count: usize,
+    pub targets: Vec<String>,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub min_size_bytes: Option<u64>,
+    pub max_size_bytes: Option<u64>,
+    pub min_age_days: Option<u32>,
+}
+
 /// Binary IPC node layout shared between the Rust backend and the WebGL2 instanced renderer.
 ///
 /// Every instance occupies exactly 32 bytes (8 x `f32`, C-compatible layout).
@@ -106,7 +138,7 @@ mod tests {
         let setup = include_str!("../windows/CoreClean.iss");
         for directive in [
             "AppVersion={#AppVersion}",
-            "OutputBaseFilename=CoreClean_{#AppVersion}_v9_VoiceStyle-setup",
+            "OutputBaseFilename=CoreClean_v{#AppVersion}-setup",
             "VersionInfoVersion={#AppWindowsVersion}",
             "VersionInfoProductVersion={#AppWindowsVersion}",
             "VersionInfoTextVersion={#AppVersion}",

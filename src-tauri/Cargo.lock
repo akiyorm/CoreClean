@@ -418,11 +418,13 @@ dependencies = [
 
 [[package]]
 name = "coreclean"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "embed-resource",
  "flate2",
+ "glob",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

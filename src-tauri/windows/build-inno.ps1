@@ -6,7 +6,7 @@ npm run build:setup -- -Release
 Set CORECLEAN_CERT_THUMBPRINT to an installed signing certificate and put signtool.exe on PATH first.
 .EXAMPLE
 npm run build:setup -- -AllowUnsignedLocal
-For local testing only, leave CORECLEAN_CERT_THUMBPRINT unset. The installer filename ends in -unsigned.exe.
+For local testing only, leave CORECLEAN_CERT_THUMBPRINT unset. The installer is saved under bundle\inno\unsigned-local.
 #>
 param(
     [string]$CompilerPath = "",
@@ -22,6 +22,7 @@ $manifest = Join-Path $tauriDir "Cargo.toml"
 $issPath = Join-Path $PSScriptRoot "CoreClean.iss"
 $targetDir = Join-Path $tauriDir "target"
 $outputDir = Join-Path $targetDir "release\bundle\inno"
+if ($AllowUnsignedLocal) { $outputDir = Join-Path $outputDir "unsigned-local" }
 
 $certificateThumbprint = $env:CORECLEAN_CERT_THUMBPRINT
 if (-not $VersionDefinitionsOnly) {
@@ -78,8 +79,7 @@ if ($VersionDefinitionsOnly) {
     return
 }
 
-$setupBaseName = "CoreClean_${appVersion}_v9_VoiceStyle-setup"
-if ($AllowUnsignedLocal) { $setupBaseName += "-unsigned" }
+$setupBaseName = "CoreClean_v${appVersion}-setup"
 $setupFileName = "$setupBaseName.exe"
 
 if ([string]::IsNullOrWhiteSpace($CompilerPath)) {

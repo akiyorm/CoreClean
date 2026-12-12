@@ -31,6 +31,7 @@ fn write_manifest_resource(out_dir: &Path) -> PathBuf {
 fn main() {
     println!("cargo:rerun-if-changed=CoreClean.exe.manifest.in");
     println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-changed=icons");
     let config: serde_json::Value = serde_json::from_str(include_str!("tauri.conf.json"))
         .expect("Failed to read tauri.conf.json");
     assert_eq!(

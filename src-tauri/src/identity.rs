@@ -104,7 +104,7 @@ pub enum IdentityVerdict {
     Unavailable(String),
 }
 
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -223,7 +223,7 @@ fn direct_dos_path(path: &Path) -> Result<String, DeletionError> {
     Ok(path.to_owned())
 }
 
-fn open_deletion_entry(path: &str, delete: bool) -> Result<OwnedHandle, DeletionError> {
+fn open_deletion_entry(path: &str, delete: bool, share_delete: bool) -> Result<OwnedHandle, DeletionError> {
     let root_path = format!(r"\\?\{}", &path[..3]);
     let wide_root: Vec<u16> = root_path.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: The validated drive root is NUL-terminated and the returned handle is owned here.
@@ -269,10 +269,10 @@ fn open_deletion_entry(path: &str, delete: bool) -> Result<OwnedHandle, Deletion
     let access = ACCESS_FILE_READ_ATTRIBUTES | SYNCHRONIZE.0 | if delete { DELETE.0 } else { 0 };
     let share = FILE_SHARE_READ
         | FILE_SHARE_WRITE
-        | if delete {
-            Default::default()
-        } else {
+        | if share_delete {
             FILE_SHARE_DELETE
+        } else {
+            Default::default()
         };
     // SAFETY: The counted UTF-16 name and its object attributes live until the synchronous
     // open returns. Windows initializes the writable handle and I/O status block.
@@ -362,7 +362,7 @@ fn handle_final_name(handle: &OwnedHandle, capacity: usize) -> Result<String, De
 
 pub(crate) fn preview_deletion_entry(path: &Path) -> Result<DeletionSnapshot, DeletionError> {
     let path = direct_dos_path(path)?;
-    let handle = open_deletion_entry(&path, false)?;
+    let handle = open_deletion_entry(&path, false, true)?;
     describe_deletion_entry(&handle, &path)
 }
 
@@ -375,21 +375,7 @@ impl VerifiedDeletion {
         expected: &DeletionSnapshot,
         is_safelisted: impl FnOnce(&str) -> bool,
     ) -> Result<Self, DeletionError> {
-        let path = direct_dos_path(path)?;
-        let handle = open_deletion_entry(&path, true)?;
-        let live = describe_deletion_entry(&handle, &path)?;
-        if is_safelisted(&live.resolved_path) {
-            return Err(DeletionError::UnsafePath(String::from(
-                "The resolved target is safelisted.",
-            )));
-        }
-        if &live != expected {
-            return Err(DeletionError::Changed(format!(
-                "The target identity, type, or path changed (preview {}; live {}).",
-                expected.identity, live.identity
-            )));
-        }
-        Ok(Self(handle))
+        open_verified_entry(path, expected, true, is_safelisted).map(Self)
     }
 
     pub(crate) fn delete(self) -> Result<(), windows::core::Error> {
@@ -405,6 +391,36 @@ impl VerifiedDeletion {
             )
         }
     }
+}
+
+/// Holds the verified file open without delete sharing while SQLite opens it for maintenance.
+pub(crate) fn pin_verified_file(
+    path: &Path,
+    expected: &DeletionSnapshot,
+    is_safelisted: impl FnOnce(&str) -> bool,
+) -> Result<OwnedHandle, DeletionError> {
+    open_verified_entry(path, expected, false, is_safelisted)
+}
+
+fn open_verified_entry(
+    path: &Path,
+    expected: &DeletionSnapshot,
+    delete: bool,
+    is_safelisted: impl FnOnce(&str) -> bool,
+) -> Result<OwnedHandle, DeletionError> {
+    let path = direct_dos_path(path)?;
+    let handle = open_deletion_entry(&path, delete, false)?;
+    let live = describe_deletion_entry(&handle, &path)?;
+    if is_safelisted(&live.resolved_path) {
+        return Err(DeletionError::UnsafePath(String::from("The resolved target is safelisted.")));
+    }
+    if &live != expected {
+        return Err(DeletionError::Changed(format!(
+            "The target identity, type, or path changed (preview {}; live {}).",
+            expected.identity, live.identity
+        )));
+    }
+    Ok(handle)
 }
 
 fn file_information_identity(information: &BY_HANDLE_FILE_INFORMATION) -> TargetIdentity {

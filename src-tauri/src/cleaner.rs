@@ -3,11 +3,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use regex::{Regex, RegexBuilder};
+use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE,
@@ -17,11 +20,13 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 use crate::identity::{
-    capture_path_identity, identity_from_index, preview_deletion_entry, verify_path_identity,
-    DeletionError, DeletionKind, DeletionSnapshot, IdentityVerdict, TargetIdentity,
+    identity_from_index, pin_verified_file, preview_deletion_entry,
+    DeletionError, DeletionKind, DeletionSnapshot, TargetIdentity,
     VerifiedDeletion,
 };
 use crate::ipc_types::{APP_NAME, APP_VERSION};
+pub use crate::ipc_types::CleanerRuleView;
+use crate::ipc_types::CleanerCautionLevel;
 use crate::mft::{VolumeIndex, NODE_FLAG_JUNK, NTFS_ROOT_FRN};
 use crate::rule_overrides::{RuleOverride, ScopeFilter, MAX_SCOPE_PATHS};
 
@@ -41,6 +46,29 @@ pub const HARDCODED_SAFELIST_PREFIXES: &[&str] = &[
     r"c:\windows\boot",
     r"c:\program files",
     r"c:\program files (x86)",
+    r"c:\boot",
+    r"c:\recovery",
+];
+
+// A finite depth protects a container without blanket-blocking its dedicated caches.
+const PROTECTED_WINDOWS_ROOTS: &[(&str, usize)] = &[
+    ("%WINDIR%", 0), ("%SYSTEMROOT%", 0), ("%USERPROFILE%", 0),
+    ("%LOCALAPPDATA%", 0), (r"%USERPROFILE%\Searches", 0),
+    ("%APPDATA%", 1), ("%PROGRAMDATA%", 1), ("%LOCALAPPDATALOW%", 1),
+    ("%DOCUMENTS%", 1), ("%PUBLIC%", 1),
+    ("%DESKTOP%", usize::MAX), ("%MUSIC%", usize::MAX),
+    ("%PICTURES%", usize::MAX), ("%VIDEO%", usize::MAX),
+    (r"%WINDIR%\System32", usize::MAX), (r"%WINDIR%\SysWOW64", usize::MAX),
+    (r"%WINDIR%\WinSxS", usize::MAX), (r"%WINDIR%\Boot", usize::MAX),
+    ("%PROGRAMFILES%", usize::MAX), ("%PROGRAMFILES(X86)%", usize::MAX),
+];
+
+const PROTECTED_PROFILE_TREES: &[&str] = &[
+    "Box", "Creative Cloud Files", "Dropbox", "Favorites", "Google Drive", "Links",
+    "My Virtual Machines", "OneDrive", "Saved Games", "Nextcloud", "ownCloud", "sync",
+    "Virtualbox VMs", "VMs", "backup", "backups", "dev", "code", "projects", ".ansible",
+    ".aws", ".azure", ".env", ".gcloud", ".git-credentials", ".gnupg", ".idea", ".kube",
+    ".netrc", ".ssh",
 ];
 
 /// Immutable compile-time protected root system files.
@@ -70,9 +98,15 @@ pub struct CleanerRuleSet {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CleanerRule {
     pub id: String,
+    #[serde(default)]
+    pub legacy_ids: Vec<String>,
     pub name: String,
     pub category: String,
     pub description: String,
+    #[serde(default)]
+    pub caution_note: Option<String>,
+    #[serde(default)]
+    pub caution_level: Option<CleanerCautionLevel>,
     #[serde(default = "default_true")]
     pub default_enabled: bool,
     #[serde(default)]
@@ -106,10 +140,64 @@ pub struct CleanerTarget {
     pub recursive: bool,
     #[serde(default)]
     pub delete_empty_dirs: bool,
-    #[serde(default = "default_action_delete")]
+    #[serde(default = "default_action_delete", deserialize_with = "parse_target_action")]
     pub action: String,
     #[serde(default)]
     pub process_guard: Option<String>,
+    #[serde(default)]
+    pub file_only: bool,
+    #[serde(default)]
+    pub remove_root: bool,
+    #[serde(default, deserialize_with = "parse_target_regex")]
+    pub regex: Option<Regex>,
+    #[serde(default, deserialize_with = "parse_target_regex")]
+    pub nregex: Option<Regex>,
+    #[serde(default, deserialize_with = "parse_target_regex")]
+    pub wholeregex: Option<Regex>,
+    #[serde(default, deserialize_with = "parse_target_regex")]
+    pub nwholeregex: Option<Regex>,
+}
+
+impl CleanerRule {
+    fn enabled_by_default(&self) -> bool {
+        self.default_enabled && self.caution_level != Some(CleanerCautionLevel::Warning)
+    }
+}
+
+fn parse_target_regex<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Regex>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|pattern| RegexBuilder::new(&pattern).case_insensitive(true).build())
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
+fn parse_target_action<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let action = String::deserialize(deserializer)?.to_ascii_lowercase();
+    match action.as_str() {
+        "delete" | "vacuum" | "flush_dns" => Ok(action),
+        _ => Err(serde::de::Error::custom(format!("Unsupported cleanup action '{action}'"))),
+    }
+}
+
+impl CleanerTarget {
+    fn display_path(&self) -> String {
+        if self.action == "flush_dns" {
+            return "Windows DNS resolver cache".into();
+        }
+        let path = expand_env_vars(&self.path).replace('/', "\\");
+        match &self.glob {
+            Some(glob) => format!(r"{}\{glob}", path.trim_end_matches('\\')),
+            None => path,
+        }
+    }
+
+    fn matches_entry(&self, path: &Path, name: &str) -> bool {
+        self.glob.as_deref().is_none_or(|pattern| glob_matches_ci(pattern, name))
+            && self.regex.as_ref().is_none_or(|regex| regex.is_match(name))
+            && self.nregex.as_ref().is_none_or(|regex| !regex.is_match(name))
+            && self.wholeregex.as_ref().is_none_or(|regex| regex.is_match(&path.to_string_lossy()))
+            && self.nwholeregex.as_ref().is_none_or(|regex| !regex.is_match(&path.to_string_lossy()))
+    }
 }
 
 const fn default_true() -> bool {
@@ -173,7 +261,7 @@ pub struct PlannedVacuumTarget {
     pub rule_idx: usize,
     pub path: PathBuf,
     pub process_guard: Option<String>,
-    pub expected_identity: TargetIdentity,
+    pub(crate) entry: DeletionSnapshot,
 }
 
 /// Exact directory deletion target snapshot bound to a Dry-Run plan.
@@ -388,6 +476,26 @@ pub fn is_safelisted_path(path: &str) -> bool {
         return true;
     }
 
+    if canon.split('\\').any(|part| matches!(part, ".git" | ".hg" | ".bzr" | ".svn")) {
+        return true;
+    }
+    static PROTECTED: OnceLock<Vec<(String, usize)>> = OnceLock::new();
+    let protected = PROTECTED.get_or_init(|| {
+        PROTECTED_WINDOWS_ROOTS.iter().map(|(path, depth)| (expand_env_vars(path), *depth))
+            .chain(PROTECTED_PROFILE_TREES.iter().map(|folder| {
+                (expand_env_vars(&format!(r"%USERPROFILE%\{folder}")), usize::MAX)
+            }))
+            .filter(|(path, _)| Path::new(path).is_absolute())
+            .map(|(path, depth)| (canonicalize_win_path(&path), depth))
+            .collect()
+    });
+    if protected.iter().any(|(root, depth)| {
+        canon == *root || canon.strip_prefix(root.as_str()).and_then(|tail| tail.strip_prefix('\\'))
+            .is_some_and(|relative| relative.split('\\').take(depth.saturating_add(1)).count() <= *depth)
+    }) {
+        return true;
+    }
+
     if let Some(relative) = canon.get(2..).filter(|_| {
         canon
             .as_bytes()
@@ -395,6 +503,11 @@ pub fn is_safelisted_path(path: &str) -> bool {
             .is_some_and(u8::is_ascii_alphabetic)
             && canon.as_bytes().get(1) == Some(&b':')
     }) {
+        if relative == r"\users"
+            || relative.strip_prefix(r"\users\").is_some_and(|profile| !profile.contains('\\'))
+        {
+            return true;
+        }
         for &prefix in HARDCODED_SAFELIST_PREFIXES {
             let suffix = &prefix[2..];
             if relative == suffix
@@ -433,7 +546,7 @@ pub fn expand_env_vars(input: &str) -> String {
         if let Some(end) = after_start.find('%') {
             let var_name = &after_start[..end];
             if !var_name.is_empty() {
-                if let Ok(val) = std::env::var(var_name) {
+                if let Some(val) = rule_path_variable(var_name) {
                     out.push_str(&val);
                 } else {
                     out.push('%');
@@ -451,9 +564,73 @@ pub fn expand_env_vars(input: &str) -> String {
     out
 }
 
+fn rule_path_variable(name: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_LocalAppDataLow, FOLDERID_Music,
+        FOLDERID_Pictures, FOLDERID_Recent, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY,
+    };
+    let key = name.to_ascii_uppercase();
+    let folder = match key.as_str() {
+        "DESKTOP" => &FOLDERID_Desktop,
+        "DOCUMENTS" => &FOLDERID_Documents,
+        "LOCALAPPDATALOW" => &FOLDERID_LocalAppDataLow,
+        "MUSIC" => &FOLDERID_Music,
+        "PICTURES" => &FOLDERID_Pictures,
+        "RECENT" => &FOLDERID_Recent,
+        "VIDEO" => &FOLDERID_Videos,
+        "COMMONAPPDATA" => return std::env::var("PROGRAMDATA").ok(),
+        "CURRENT_USER_SID" => return current_user_sid().map(str::to_owned),
+        _ => return std::env::var(name).ok(),
+    };
+    // SAFETY: The folder ID is a Windows constant. The shell allocates the returned string.
+    unsafe {
+        let path = SHGetKnownFolderPath(folder, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let value = path.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0.cast()));
+        value
+    }
+}
+
+fn current_user_sid() -> Option<&'static str> {
+    use windows::Win32::{
+        Foundation::LocalFree,
+        Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| {
+        let mut token = HANDLE::default();
+        let mut storage = [0usize; 32];
+        let mut bytes_written = 0;
+        // SAFETY: Storage is aligned for TOKEN_USER and sized by the supplied buffer length.
+        // The SID pointer stays within storage until conversion. Both OS allocations are released.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+            let result = GetTokenInformation(token, TokenUser, Some(storage.as_mut_ptr().cast()),
+                size_of_val(&storage) as u32, &mut bytes_written);
+            let _ = CloseHandle(token);
+            result.ok()?;
+            let user = &*storage.as_ptr().cast::<TOKEN_USER>();
+            let mut sid = windows::core::PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut sid).ok()?;
+            let value = sid.to_string().ok();
+            let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(sid.0.cast())));
+            value
+        }
+    }).as_deref()
+}
+
 /// Simple case-insensitive glob matcher supporting `*` and `?` wildcards.
 #[must_use]
 pub fn glob_matches_ci(pattern: &str, candidate: &str) -> bool {
+    if pattern.contains('[') {
+        return glob::Pattern::new(pattern).is_ok_and(|pattern| {
+            pattern.matches_with(candidate, glob::MatchOptions {
+                case_sensitive: false,
+                ..glob::MatchOptions::new()
+            })
+        });
+    }
     let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let s: Vec<char> = candidate.to_ascii_lowercase().chars().collect();
     let (mut pi, mut si) = (0usize, 0usize);
@@ -489,7 +666,7 @@ const MAX_WILDCARD_TARGETS: usize = 32;
 ///
 /// Targets without wildcards are returned unchanged so the common path stays allocation-cheap.
 fn expand_target_paths(pattern: &str) -> Vec<PathBuf> {
-    if !pattern.contains('*') && !pattern.contains('?') {
+    if !pattern.contains(['*', '?', '[']) {
         return vec![PathBuf::from(pattern)];
     }
     if pattern.starts_with(r"\\") {
@@ -497,8 +674,10 @@ fn expand_target_paths(pattern: &str) -> Vec<PathBuf> {
     }
 
     let mut current: Vec<String> = vec![String::new()];
-    for component in pattern.split(['\\', '/']).filter(|part| !part.is_empty()) {
-        let wildcard = component.contains('*') || component.contains('?');
+    let mut components = pattern.split(['\\', '/']).filter(|part| !part.is_empty()).peekable();
+    while let Some(component) = components.next() {
+        let wildcard = component.contains(['*', '?', '[']);
+        let is_last = components.peek().is_none();
         let mut next: Vec<String> = Vec::new();
         for base in &current {
             if wildcard {
@@ -506,12 +685,13 @@ fn expand_target_paths(pattern: &str) -> Vec<PathBuf> {
                     continue;
                 };
                 for entry in entries.flatten() {
-                    if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    let path = entry.path();
+                    if !plain_metadata(&path).is_some_and(|metadata| is_last || metadata.is_dir()) {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if glob_matches_ci(component, &name) {
-                        next.push(entry.path().to_string_lossy().into_owned());
+                        next.push(path.to_string_lossy().into_owned());
                         if next.len() >= MAX_WILDCARD_TARGETS {
                             break;
                         }
@@ -525,6 +705,9 @@ fn expand_target_paths(pattern: &str) -> Vec<PathBuf> {
                 joined.push_str(component);
                 next.push(joined);
             }
+            if next.len() >= MAX_WILDCARD_TARGETS {
+                break;
+            }
         }
         current = next;
         if current.is_empty() {
@@ -535,6 +718,13 @@ fn expand_target_paths(pattern: &str) -> Vec<PathBuf> {
     current.sort();
     current.dedup();
     current.into_iter().map(PathBuf::from).collect()
+}
+
+fn plain_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    std::fs::symlink_metadata(path).ok().filter(|metadata| {
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+    })
 }
 
 /// Clears the Windows DNS resolver cache without ever showing a console window.
@@ -579,24 +769,21 @@ pub fn load_cleaner_ruleset(custom_toml: Option<&str>) -> Result<CleanerRuleSet,
         .map_err(|err| format!("Failed to parse embedded cleaners.toml: {err}"))
 }
 
-/// One cleaner rule together with its effective, UI-editable scope.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CleanerRuleView {
-    pub rule_id: String,
-    pub name: String,
-    pub category: String,
-    pub group: Option<String>,
-    pub description: String,
-    pub default_enabled: bool,
-    pub enabled: bool,
-    pub overridden: bool,
-    pub targets: Vec<String>,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub min_size_bytes: Option<u64>,
-    pub max_size_bytes: Option<u64>,
-    pub min_age_days: Option<u32>,
+fn effective_override<'a>(
+    rule: &CleanerRule,
+    overrides: &'a BTreeMap<String, RuleOverride>,
+) -> Option<&'a RuleOverride> {
+    overrides.get(&rule.id.to_ascii_lowercase()).or_else(|| {
+        rule.legacy_ids
+            .iter()
+            .filter_map(|id| overrides.get(id))
+            .filter(|entry| rule.enabled_by_default() || entry.enabled != Some(true))
+            .min_by_key(|entry| match entry.enabled {
+                Some(false) => 0,
+                Some(true) => 1,
+                None => 2,
+            })
+    })
 }
 
 /// Lists every cleaner rule with the scope that would actually be applied.
@@ -607,32 +794,40 @@ pub fn list_rule_views(
     let ruleset = load_cleaner_ruleset(custom_rules_toml)?;
     let overrides =
         crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))?;
-    let capabilities = crate::detect::detect_capabilities();
+    let presence = crate::detect::settings_presence(&ruleset.cleaner);
     Ok(ruleset
         .cleaner
         .iter()
-        .filter(|rule| {
-            crate::detect::capability_available(rule.requires.as_deref(), &capabilities)
-        })
         .map(|rule| {
-            let rule_override = overrides.get(&rule.id.to_ascii_lowercase());
+            let rule_override = effective_override(rule, &overrides);
             let scope = build_scope(rule, rule_override);
+            let default_enabled = rule.enabled_by_default();
+            let caution_level = rule.caution_level.or_else(|| {
+                rule.caution_note.as_ref().map(|_| {
+                    if default_enabled { CleanerCautionLevel::Info } else { CleanerCautionLevel::Warning }
+                })
+            });
+            let mut seen = HashSet::new();
+            let targets: Vec<_> = rule.targets.iter().map(CleanerTarget::display_path)
+                .filter(|path| seen.insert(path.to_ascii_lowercase()))
+                .collect();
             CleanerRuleView {
                 rule_id: rule.id.clone(),
                 name: rule.name.clone(),
                 category: rule.category.clone(),
                 group: rule.group.clone(),
                 description: rule.description.clone(),
-                default_enabled: rule.default_enabled,
+                caution_note: rule.caution_note.clone(),
+                caution_level,
+                detected: presence[crate::detect::presence_key(rule)],
+                default_enabled,
                 enabled: rule_override
                     .and_then(|entry| entry.enabled)
-                    .unwrap_or(rule.default_enabled),
+                    .unwrap_or(default_enabled),
                 overridden: rule_override.is_some(),
-                targets: rule
-                    .targets
-                    .iter()
-                    .map(|target| expand_env_vars(&target.path))
-                    .collect(),
+                primary_target_path: targets.first().cloned(),
+                additional_target_count: targets.len().saturating_sub(1),
+                targets,
                 include: scope.include,
                 exclude: scope.exclude,
                 min_size_bytes: scope.min_size_bytes,
@@ -803,38 +998,6 @@ pub fn run_cleaner(
     execute_planned_clean_inner(index, plan, false, |_| {})
 }
 
-fn resolve_target_identity(
-    path: &Path,
-    scan_identity: Option<TargetIdentity>,
-    scanned_index: bool,
-) -> Result<TargetIdentity, (&'static str, String)> {
-    match scan_identity {
-        Some(expected) => match verify_path_identity(path, expected) {
-            IdentityVerdict::Verified => Ok(expected),
-            IdentityVerdict::Changed { expected, observed } => Err((
-                "SKIPPED_IDENTITY_CHANGED",
-                format!("SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"),
-            )),
-            IdentityVerdict::Unavailable(reason) => Err((
-                "SKIPPED_IDENTITY_UNAVAILABLE",
-                format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
-            )),
-        },
-        None if scanned_index => Err((
-            "SKIPPED_UNSCANNED_TARGET",
-            String::from("SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)"),
-        )),
-        // Even without an MFT index, capture the live NTFS identity during preview so
-        // execution still catches any TOCTOU swap before deleting or vacuuming.
-        None => capture_path_identity(path).map_err(|reason| {
-            (
-                "SKIPPED_IDENTITY_UNAVAILABLE",
-                format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
-            )
-        }),
-    }
-}
-
 fn snapshot_deletion(
     path: &Path,
     kind: DeletionKind,
@@ -881,7 +1044,8 @@ fn build_preview_and_plan(
 ) -> Result<(CleanReport, PendingCleanPlan), String> {
     let start_time = Instant::now();
     let ruleset = load_cleaner_ruleset(options.custom_rules_toml.as_deref())?;
-    let capabilities = crate::detect::detect_capabilities();
+    let presence = options.custom_rules_toml.is_none().then(|| crate::detect::settings_presence(&ruleset.cleaner));
+    let capabilities = presence.is_none().then(crate::detect::detect_capabilities);
     let active_procs = running_process_names();
     let override_path = resolve_audit_db_path(options.audit_db_path.as_deref());
     let scope_overrides = crate::rule_overrides::load_overrides_from(&override_path)?;
@@ -907,6 +1071,7 @@ fn build_preview_and_plan(
     let mut flush_dns_targets = Vec::new();
     let mut seen_file_paths: HashSet<String> = HashSet::new();
     let mut seen_dir_paths: HashSet<String> = HashSet::new();
+    let mut seen_vacuum_paths = HashSet::new();
 
     let mut total_matched_files: u64 = 0;
     let mut total_bytes_targeted: u64 = 0;
@@ -917,16 +1082,18 @@ fn build_preview_and_plan(
     let mut total_skipped_filtered: u64 = 0;
 
     for rule in &ruleset.cleaner {
-        if !crate::detect::capability_available(rule.requires.as_deref(), &capabilities) {
+        if capabilities.as_ref().is_some_and(|capabilities| !crate::detect::capability_available(rule.requires.as_deref(), capabilities)) {
             continue;
         }
-        let rule_override = scope_overrides.get(&rule.id.to_ascii_lowercase());
+        let rule_override = effective_override(rule, &scope_overrides);
         let enabled = if selected_ids.is_empty() {
-            rule_override
+            let detected = presence.as_ref().is_none_or(|presence| presence[crate::detect::presence_key(rule)]);
+            detected && rule_override
                 .and_then(|entry| entry.enabled)
-                .unwrap_or(rule.default_enabled)
+                .unwrap_or_else(|| rule.enabled_by_default())
         } else {
             selected_ids.contains(&rule.id.to_ascii_lowercase())
+                || (rule.enabled_by_default() && rule.legacy_ids.iter().any(|id| selected_ids.contains(id)))
         };
         if !enabled {
             continue;
@@ -956,6 +1123,11 @@ fn build_preview_and_plan(
                 continue;
             }
 
+            if target.action == "flush_dns" {
+                flush_dns_targets.push((rule_idx, expanded));
+                continue;
+            }
+
             if is_safelisted_path(&expanded) {
                 summary.blocked_safelist += 1;
                 if sample_items.len() < 120 {
@@ -971,8 +1143,7 @@ fn build_preview_and_plan(
                 continue;
             }
 
-            if target.action.eq_ignore_ascii_case("flush_dns") {
-                flush_dns_targets.push((rule_idx, expanded));
+            if !Path::new(&expanded).is_absolute() || Path::new(&expanded).components().any(|part| part == std::path::Component::ParentDir) {
                 continue;
             }
 
@@ -989,6 +1160,11 @@ fn build_preview_and_plan(
 
                 if target.action.eq_ignore_ascii_case("vacuum") {
                     let vacuum_canon = canonicalize_win_path(&resolved);
+                    let name = target_path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                    if seen_vacuum_paths.contains(&vacuum_canon) || !target.matches_entry(target_path, name)
+                        || scope.is_excluded(&vacuum_canon) || !scope.is_included(&vacuum_canon) {
+                        continue;
+                    }
                     let mut vacuum_identity: Option<TargetIdentity> = None;
                     if let (Some(idx_mut), Some(path_lookup)) =
                         (index.as_deref_mut(), mft_path_lookup.as_ref())
@@ -1013,6 +1189,7 @@ fn build_preview_and_plan(
                             issue_items: &mut issue_items,
                         },
                     ) {
+                        seen_vacuum_paths.insert(vacuum_canon);
                         planned_vacuums.push(planned);
                     }
                     continue;
@@ -1022,9 +1199,7 @@ fn build_preview_and_plan(
                 let mut candidate_dirs: Vec<PathBuf> = Vec::new();
                 collect_target_entries(
                     target_path,
-                    target.glob.as_deref(),
-                    target.recursive,
-                    target.delete_empty_dirs,
+                    target,
                     &mut candidate_files,
                     &mut candidate_dirs,
                     &mut summary,
@@ -1040,7 +1215,7 @@ fn build_preview_and_plan(
                     }
 
                     let canon = canonicalize_win_path(&file_str);
-                    if !seen_file_paths.insert(canon.clone()) {
+                    if seen_file_paths.contains(&canon) {
                         continue;
                     }
 
@@ -1103,6 +1278,7 @@ fn build_preview_and_plan(
                     };
 
                     summary.matched_files += 1;
+                    seen_file_paths.insert(canon);
                     summary.bytes_targeted = summary.bytes_targeted.saturating_add(candidate_size);
                     planned_files.push(PlannedFileTarget {
                         rule_idx,
@@ -1131,6 +1307,9 @@ fn build_preview_and_plan(
                             continue;
                         }
                         let canon_dir = canonicalize_win_path(&dir_str);
+                        if scope.is_excluded(&canon_dir) || !scope.is_included(&canon_dir) {
+                            continue;
+                        }
                         if !seen_dir_paths.insert(canon_dir.clone()) {
                             continue;
                         }
@@ -1488,12 +1667,12 @@ fn preview_vacuum_target(
     accounting: &mut RuleAccounting<'_>,
 ) -> Option<PlannedVacuumTarget> {
     let path_str = db_path.to_string_lossy().into_owned();
-    if is_safelisted_path(&path_str) || !db_path.is_file() {
+    if is_safelisted_path(&path_str) || !plain_metadata(db_path).is_some_and(|entry| entry.is_file()) {
         return None;
     }
 
     if let Some(ref proc_name) = target.process_guard {
-        if active_procs.contains(&proc_name.to_ascii_lowercase()) {
+        if proc_name.split('|').any(|name| active_procs.contains(&name.to_ascii_lowercase())) {
             accounting.summary.skipped_locked += 1;
             let item = CleanCandidateItem {
                 rule_id: rule.id.clone(),
@@ -1513,13 +1692,13 @@ fn preview_vacuum_target(
         }
     }
 
-    let expected_identity = match resolve_target_identity(db_path, identity.expected, identity.scanned)
+    let entry = match snapshot_deletion(db_path, DeletionKind::File, identity.expected, identity.scanned)
     {
         Ok(id) => {
             accounting.summary.identity_verified += 1;
             id
         }
-        Err((_, status)) => {
+        Err(status) => {
             accounting.summary.identity_mismatches += 1;
             let item = CleanCandidateItem {
                 rule_id: rule.id.clone(),
@@ -1557,7 +1736,7 @@ fn preview_vacuum_target(
         rule_idx,
         path: db_path.to_path_buf(),
         process_guard: target.process_guard.clone(),
-        expected_identity,
+        entry,
     })
 }
 
@@ -1575,7 +1754,7 @@ fn execute_planned_vacuum(
     }
 
     if let Some(ref proc_name) = vacuum.process_guard {
-        if active_procs.contains(&proc_name.to_ascii_lowercase()) {
+        if proc_name.split('|').any(|name| active_procs.contains(&name.to_ascii_lowercase())) {
             summary.skipped_locked += 1;
             let item = CleanCandidateItem {
                 rule_id: summary.rule_id.clone(),
@@ -1595,24 +1774,13 @@ fn execute_planned_vacuum(
         }
     }
 
-    match verify_path_identity(&vacuum.path, vacuum.expected_identity) {
-        IdentityVerdict::Verified => summary.identity_verified += 1,
-        IdentityVerdict::Changed { expected, observed } => {
-            summary.identity_mismatches += 1;
-            if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
-                issue_items.push(CleanCandidateItem {
-                    rule_id: summary.rule_id.clone(),
-                    rule_name: summary.rule_name.clone(),
-                    path: path_str,
-                    size_bytes: std::fs::metadata(&vacuum.path).map(|m| m.len()).unwrap_or(0),
-                    action: String::from("vacuum"),
-                    status: format!("SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"),
-                });
-            }
-            return;
+    let _pinned_file = match pin_verified_file(&vacuum.path, &vacuum.entry, is_safelisted_path) {
+        Ok(handle) => {
+            summary.identity_verified += 1;
+            handle
         }
-        IdentityVerdict::Unavailable(reason) => {
-            summary.identity_mismatches += 1;
+        Err(reason) => {
+            let status = verification_failure(reason, summary);
             if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
                 issue_items.push(CleanCandidateItem {
                     rule_id: summary.rule_id.clone(),
@@ -1620,16 +1788,20 @@ fn execute_planned_vacuum(
                     path: path_str,
                     size_bytes: 0,
                     action: String::from("vacuum"),
-                    status: format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
+                    status,
                 });
             }
             return;
         }
-    }
+    };
 
     let before_size = std::fs::metadata(&vacuum.path).map(|m| m.len()).unwrap_or(0);
     summary.matched_files += 1;
-    let status = match Connection::open(&vacuum.path).and_then(|conn| conn.execute_batch("VACUUM;")) {
+    let status = match Connection::open_with_flags(&vacuum.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_millis(250))?;
+            conn.execute_batch("VACUUM;")
+        }) {
         Ok(()) => {
             let after_size = std::fs::metadata(&vacuum.path)
                 .map(|m| m.len())
@@ -1666,21 +1838,29 @@ fn execute_planned_vacuum(
 #[allow(clippy::too_many_arguments)]
 fn collect_target_entries(
     root: &Path,
-    glob: Option<&str>,
-    recursive: bool,
-    collect_dirs: bool,
+    target: &CleanerTarget,
     files_out: &mut Vec<PathBuf>,
     dirs_out: &mut Vec<PathBuf>,
     summary: &mut RuleCleanSummary,
     issue_items: &mut Vec<CleanCandidateItem>,
     rule: &CleanerRule,
 ) {
-    if root.is_file() {
+    let Some(metadata) = plain_metadata(root) else { return; };
+    if metadata.is_file() {
         let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if glob.is_none_or(|g| glob_matches_ci(g, name)) {
+        if target.matches_entry(root, name) {
             files_out.push(root.to_path_buf());
         }
         return;
+    }
+    if target.file_only || !metadata.is_dir() || preview_deletion_entry(root).is_err() {
+        return;
+    }
+    if target.remove_root && target.delete_empty_dirs {
+        let name = root.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if target.matches_entry(root, name) {
+            dirs_out.push(root.to_path_buf());
+        }
     }
 
     // Iterative stack traversal (never recursive) for bounded targeted cleanup folders.
@@ -1718,24 +1898,19 @@ fn collect_target_entries(
             let Ok(entry) = entry_res else {
                 continue;
             };
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
             let child_path = entry.path();
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                if recursive {
+            let Some(metadata) = plain_metadata(&child_path) else { continue; };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if metadata.is_dir() {
+                if target.recursive {
                     stack.push((child_path.clone(), depth + 1));
-                    if collect_dirs {
+                    if target.delete_empty_dirs && target.matches_entry(&child_path, &name) {
                         dirs_out.push(child_path);
                     }
                 }
-            } else if ft.is_file() {
-                let fname = entry.file_name();
-                let fname_str = fname.to_string_lossy();
-                if glob.is_none_or(|g| glob_matches_ci(g, &fname_str)) {
+            } else if metadata.is_file() {
+                if target.matches_entry(&child_path, &name) {
                     files_out.push(child_path);
                 }
             }
@@ -2466,6 +2641,49 @@ mod tests {
     }
 
     #[test]
+    fn catalog_requires_cautions_for_opt_in_rules_and_unique_legacy_ids() {
+        let ruleset = load_cleaner_ruleset(None).unwrap();
+        let mut ids: HashSet<&str> = ruleset.cleaner.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids.len(), ruleset.cleaner.len());
+        let retired_groups = [
+            "Warzone2100", "Hippo OpenSim Viewer", "Second Life Viewer", "aMule",
+            "HexChat", "Miro", "Pidgin", "RealPlayer", "Flash Player", "Google Toolbar",
+            "Safari", "Silverlight", "Yahoo! Messenger",
+        ];
+        for rule in &ruleset.cleaner {
+            assert!(!retired_groups.contains(&rule.group.as_deref().unwrap_or_default()));
+            if !rule.default_enabled || rule.caution_note.is_some() {
+                let level = if rule.default_enabled { CleanerCautionLevel::Info } else { CleanerCautionLevel::Warning };
+                assert_eq!(rule.caution_level, Some(level), "{}", rule.id);
+                assert!(
+                    rule.caution_note.as_deref().is_some_and(|note| !note.trim().is_empty()),
+                    "{} has no caution note",
+                    rule.id,
+                );
+            }
+            for id in &rule.legacy_ids {
+                assert!(ids.insert(id), "duplicate legacy ID: {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_rules_preserve_exclusions_without_implicitly_enabling_expanded_opt_ins() {
+        let ruleset = load_cleaner_ruleset(None).unwrap();
+        let cache = ruleset.cleaner.iter().find(|rule| rule.id == "browser_chrome_cache").unwrap();
+        let history = ruleset.cleaner.iter().find(|rule| rule.id == "browser_firefox_history").unwrap();
+        let old_cache = cache.legacy_ids[0].clone();
+        let old_history = history.legacy_ids[0].clone();
+        let saved = BTreeMap::from([
+            (old_cache.clone(), RuleOverride { rule_id: old_cache, enabled: Some(false), ..Default::default() }),
+            (old_history.clone(), RuleOverride { rule_id: old_history, enabled: Some(true), ..Default::default() }),
+        ]);
+
+        assert_eq!(effective_override(cache, &saved).unwrap().enabled, Some(false));
+        assert!(effective_override(history, &saved).is_none());
+    }
+
+    #[test]
     fn parses_embedded_cleaners_toml_cleanly() {
         let ruleset = load_cleaner_ruleset(None).expect("embedded cleaners.toml must parse");
         assert!(ruleset.cleaner.len() >= 6);
@@ -2512,6 +2730,113 @@ mod tests {
                 "missing cleaner group '{group}'"
             );
         }
+    }
+
+    #[test]
+    fn imported_options_are_visible_and_keep_their_sqlite_selection() {
+        let (sandbox, _) = identity_sandbox("catalog");
+        let db = sandbox.join("audit.sqlite");
+        let db_arg = db.to_str().unwrap();
+        let catalog = load_cleaner_ruleset(None).unwrap();
+        let ids: HashSet<_> = catalog.cleaner.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids.len(), catalog.cleaner.len());
+        assert!(is_safelisted_path(&expand_env_vars(r"%USERPROFILE%\.ssh\config")));
+        assert!(is_safelisted_path(&expand_env_vars(r"%WINDIR%\System32\notepad.exe")));
+        assert!(!is_safelisted_path(&expand_env_vars(r"%WINDIR%\Temp\old.log")));
+        let views = list_rule_views(None, Some(db_arg)).unwrap();
+        assert_eq!(views.len(), catalog.cleaner.len());
+        for rule in &views {
+            assert_eq!(rule.primary_target_path.as_ref(), rule.targets.first());
+            assert_eq!(rule.additional_target_count, rule.targets.len().saturating_sub(1));
+        }
+        let prefetch = views.iter().find(|rule| rule.rule_id == "old_prefetch").unwrap();
+        assert!(prefetch.primary_target_path.as_deref().unwrap().ends_with(r"Prefetch\*.pf"));
+        let optional = "bleachbit_slack_cookies";
+        let optional_view = views.iter().find(|rule| rule.rule_id == optional).unwrap();
+        assert_eq!(optional_view.caution_level, Some(CleanerCautionLevel::Warning));
+        assert!(!optional_view.enabled);
+        crate::rule_overrides::save_override_to(&db, &RuleOverride {
+            rule_id: optional.into(), enabled: Some(true), ..Default::default()
+        }).unwrap();
+        assert!(list_rule_views(None, Some(db_arg)).unwrap().iter()
+            .find(|rule| rule.rule_id == optional).unwrap().enabled);
+        crate::rule_overrides::clear_overrides_in(&db, None).unwrap();
+        assert!(!list_rule_views(None, Some(db_arg)).unwrap().iter()
+            .find(|rule| rule.rule_id == optional).unwrap().enabled);
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    #[test]
+    fn warning_severity_disables_even_a_conflicting_catalog_default() {
+        let rules = load_cleaner_ruleset(Some(r#"
+            [[cleaner]]
+            id = "test_warning"
+            name = "Warning"
+            category = "Test"
+            description = "Warning rule"
+            caution_level = "warning"
+            default_enabled = true
+        "#)).unwrap();
+        assert!(!rules.cleaner[0].enabled_by_default());
+    }
+
+    #[test]
+    fn imported_path_filters_are_applied_before_building_the_plan() {
+        let (sandbox, cache) = identity_sandbox("filters");
+        let files = ["run1.LOG", "run2.log", "run3.log", "run4.tmp"];
+        for file in files { std::fs::write(cache.join(file), b"test").unwrap(); }
+        let rules = format!(r#"
+[[cleaner]]
+id = "test_filters"
+name = "Filters"
+category = "Test"
+description = "Positive and negative path filters."
+targets = [{{ path = '{}\run[0-9].*', file_only = true, regex = '\.log$', nregex = '^run2', nwholeregex = 'run3' }}]
+"#, cache.display());
+        let options = CleanOptions {
+            custom_rules_toml: Some(rules),
+            audit_db_path: Some(sandbox.join("audit.sqlite").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (report, plan) = build_preview_and_plan(None, &options, false).unwrap();
+        assert_eq!(report.total_matched_files, 1);
+        assert_eq!(plan.planned_files[0].path, cache.join(files[0]));
+        assert!(files.iter().all(|name| cache.join(name).exists()));
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    #[test]
+    fn planned_sqlite_compaction_retains_data() {
+        let (sandbox, cache) = identity_sandbox("vacuum");
+        let db = cache.join("browser.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE entries (value BLOB);
+            INSERT INTO entries VALUES ('keep'), (zeroblob(65536));
+            DELETE FROM entries WHERE length(value) > 4;").unwrap();
+        drop(conn);
+        let before = std::fs::metadata(&db).unwrap().len();
+        let options = CleanOptions {
+            custom_rules_toml: Some(format!(r#"
+[[cleaner]]
+id = "test_vacuum"
+name = "Compaction"
+category = "Test"
+description = "Compact a sandbox database."
+targets = [{{ path = '{}', action = "vacuum", file_only = true }}]
+"#, db.display())),
+            audit_db_path: Some(sandbox.join("audit.sqlite").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (report, plan) = build_preview_and_plan(None, &options, false).unwrap();
+        assert_eq!(report.total_matched_files, 1);
+        assert_eq!(std::fs::metadata(&db).unwrap().len(), before);
+        let report = execute_planned_clean_inner(None, plan, false, |_| {}).unwrap();
+        assert!(report.total_bytes_freed > 0, "{:?}", report.issue_items);
+        let conn = Connection::open(&db).unwrap();
+        let value: String = conn.query_row("SELECT value FROM entries", [], |row| row.get(0)).unwrap();
+        assert_eq!(value, "keep");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(sandbox);
     }
 
     #[test]
