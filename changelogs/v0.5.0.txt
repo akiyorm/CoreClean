@@ -1,0 +1,24 @@
+### v0.5.0 (2026-12-12) - Security Isolation, Incremental Indexing & Installer Overhaul
++ Added: Elevated `--mft-helper` subprocess over a token-authenticated Named Pipe for on-demand raw `$MFT` scanning
++ Added: Plan-bound cleanup execution (`preview_clean` / `execute_clean`) with handle-verified NTFS identity checks (`SetFileInformationByHandle`)
++ Added: Strict Content Security Policy (CSP), binary symbol stripping, and build path remapping
++ Added: Zlib-compressed scan cache format (`CCIDXZ01`) with checksum and schema integrity validation
++ Added: Audit log indexing with retention limits (90 days / 500 entries) and hourly disk capacity sampling
++ Added: Automatic WebView2 Runtime detection, signature verification, and silent installation in Inno Setup
++ Added: SHA-256 Authenticode signing and verification workflow for release builds
+---
++ Changed: Lowered main executable manifest from `requireAdministrator` to `asInvoker` for unprivileged UI isolation
++ Changed: Moved index search, scan comparison, incremental USN updates, and disk health queries to background workers
++ Changed: Switched WebGL2 map to on-demand frame rendering (`low-power` preference) to eliminate idle GPU/CPU usage
++ Changed: Relocated the directory breadcrumb bar from the left sidebar to the bottom-center of the workspace
++ Changed: Enabled static CRT linking (`+crt-static`) to remove Visual C++ Redistributable dependencies
++ Changed: Switched Inno Setup to per-user installation by default and streamlined the destination wizard UI
++ Changed: Unified dynamic version synchronization (`0.5.0`) across Cargo, npm, Tauri, Windows manifest, and Inno Setup
++ Fixed: MFT helper launch failure caused by unescaped trailing backslashes (`C:\`) in Windows command-line arguments
++ Fixed: Drive type detection (`SSD`, `HDD`, `USB Flash`) and chassis rendering failing under `asInvoker` due to `GENERIC_READ` access denial
++ Fixed: Silent error swallowing when loading cleaner rule overrides from SQLite
+---
+- Removed: `requireAdministrator` elevation requirement from the main UI process
+- Removed: Legacy `preview_or_clean` endpoint and path-based delete-on-reboot fallback
+- Removed: 5-second WebView polling timer in favor of native background and focus-triggered USN checks
+- Removed: Post-install auto-launch option and bundled WebView2 bootstrapper download during packaging
