@@ -1,0 +1,38 @@
+﻿# Build
+node_modules/
+dist/
+src-tauri/target/
+target/
+
+# Personal
+# Personal
+/*.md
+!README.md
+!LICENSE.md
+!LICENSE.txt
+/.github/
+/.agents/
+/.agent/
+/agent/
+.claude/
+.cloud-attachments/
+.cursor/
+.freebuff/
+/.cargo/
+/skills-lock.json
+/.cursorignore
+/[Rr]ules/
+/[Rr]ule/
+[Rr]eports/
+rapor*.txt
+[Ss]cripts/
+/*.txt
+/*.png
+/*.jpg
+/*.jpeg
+/*.log
+/*.bak
+/*.bac
+/*.ps1
+/*.bat
+/Self

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en-US">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CoreClean v1.0.0</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas
+        id="silicon-canvas"
+        aria-label="CoreClean Silicon Die Viewport. Press 3 to switch between 2D and 3D views."
+        tabindex="0"
+      ></canvas>
+      <canvas id="labels-canvas" class="labels-canvas" aria-hidden="true"></canvas>
+      <div id="synthesis-overlay" class="synthesis-overlay" role="status" aria-live="polite" hidden>
+        <span class="synthesis-orbit" aria-hidden="true"></span>
+        <strong>CoreClean</strong>
+        <span id="synthesis-message">Indexing MFT &amp; Building Die Topology...</span>
+      </div>
+      <div class="hud-stack">
+        <header class="titlebar" role="banner" data-tauri-drag-region>
+          <div class="titlebar-brand" data-tauri-drag-region>
+            <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
+            <span class="brand-title" data-tauri-drag-region>CoreClean</span>
+            <span class="version-badge" data-tauri-drag-region>core1.0_.v1.26dc3-0128</span>
+          </div>
+
+          <div class="titlebar-scan-controls">
+          <label class="volume-field" for="volume-select">
+            <span class="volume-label">Volume</span>
+            <select
+              id="volume-select"
+              class="hud-select"
+              aria-label="Target NTFS Volume"
+              title="Select target NTFS volume"
+            >
+              <option value="C:\" selected>C:\ (NTFS)</option>
+            </select>
+          </label>
+
+          <button
+            id="btn-analyze"
+            type="button"
+            class="hud-btn hud-btn-primary"
+            title="Index the selected NTFS volume directly from the Master File Table"
+          >
+            Scan
+          </button>
+
+          <button
+            id="btn-clean"
+            type="button"
+            class="hud-btn hud-btn-danger"
+            title="Preview reclaimable junk files via deterministic TOML rules (Dry-Run first)"
+          >
+            Dry-Run Preview
+          </button>
+          </div>
+
+          <div class="titlebar-right">
+            <div class="disk-telemetry" aria-label="Live disk telemetry">
+              <span id="disk-io-pulse" class="disk-io-pulse" aria-hidden="true"></span>
+              <span id="disk-capacity">Waiting for NTFS volume</span>
+              <div
+                class="disk-capacity-track"
+                role="progressbar"
+                aria-label="Disk space used"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <span id="disk-capacity-fill"></span>
+              </div>
+            </div>
+            <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open settings and audit history" aria-label="Settings and audit history">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.5 1.2-1.5 2.6-1.8-.7a8.5 8.5 0 0 1-1.6.9l-.3 1.9h-3l-.3-1.9a8.5 8.5 0 0 1-1.6-.9l-1.8.7-1.5-2.6 1.5-1.2a8.5 8.5 0 0 1 0-1.9l-1.5-1.2 1.5-2.6 1.8.7a8.5 8.5 0 0 1 1.6-.9l.3-1.9h3l.3 1.9a8.5 8.5 0 0 1 1.6.9l1.8-.7 1.5 2.6-1.5 1.2a8.5 8.5 0 0 1 0 1.8Z"/></svg>
+            </button>
+            <div class="window-controls" role="group" aria-label="Window controls">
+              <button id="btn-window-minimize" type="button" title="Minimize" aria-label="Minimize window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+              <button id="btn-window-maximize" type="button" title="Maximize or restore" aria-label="Maximize or restore window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5h9v9h-9z"/></svg></button>
+              <button id="btn-window-close" type="button" class="window-close" title="Close" aria-label="Close window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
+            </div>
+          </div>
+        </header>
+
+        <section class="hud-subbar" aria-label="Map navigation and controls">
+          <nav class="map-navigation" aria-label="Current folder">
+            <button id="btn-up-folder" type="button" class="hud-btn" disabled>Up / Back</button>
+            <div id="folder-breadcrumbs" class="folder-breadcrumbs"></div>
+          </nav>
+          <div class="category-filters" role="group" aria-label="Category filters">
+            <button type="button" class="filter-toggle" data-category="0" aria-pressed="true">System</button>
+            <button type="button" class="filter-toggle" data-category="1" aria-pressed="true">Apps</button>
+            <button type="button" class="filter-toggle" data-category="2" aria-pressed="true">User</button>
+            <button type="button" class="filter-toggle" data-category="3" aria-pressed="true">Media</button>
+          </div>
+          <div
+            class="view-mode-switch"
+            role="group"
+            aria-label="Map view mode"
+            title="Switch between a top-down blueprint and an extruded view. Press 3 or focus the map and press Tab; hold Space and drag, or middle-drag, to orbit."
+          >
+            <button id="btn-view-2d" type="button" aria-pressed="true">2D View</button>
+            <button id="btn-view-3d" type="button" aria-pressed="false">3D View</button>
+          </div>
+          <span
+            id="orbit-hint"
+            class="orbit-hint"
+            role="status"
+            aria-live="polite"
+            aria-hidden="true"
+            hidden
+          >
+            Orbit / Tilt View
+          </span>
+          <button id="btn-recenter" type="button" class="hud-btn" title="Recenter the current map view">
+            Recenter
+          </button>
+          <button
+            id="btn-reset-camera"
+            type="button"
+            class="hud-btn"
+            title="Zoom to fit the complete volume and reset the camera"
+          >
+            Zoom to Fit / Reset
+          </button>
+          <div class="hud-status-wrap" aria-live="polite">
+            <span id="status-dot" class="status-dot status-ready" aria-hidden="true"></span>
+            <span id="hud-status" class="hud-status-text">Ready — Standby</span>
+          </div>
+        </section>
+      </div>
+
+      <div class="map-legend" aria-label="Map legend">
+        <span class="legend-item"><i class="legend-swatch legend-system"></i>System</span>
+        <span class="legend-item"><i class="legend-swatch legend-apps"></i>Applications</span>
+        <span class="legend-item"><i class="legend-swatch legend-user"></i>User Data</span>
+        <span class="legend-item"><i class="legend-swatch legend-media"></i>Media/Games</span>
+        <button id="btn-highlight-junk" type="button" class="highlight-toggle" aria-pressed="true">
+          Highlight Junk
+        </button>
+        <span id="reclaimable-total" class="reclaimable-total">Reclaimable: Run Preview</span>
+        <button id="btn-map-outdated" type="button" class="map-outdated" hidden>
+          Map Outdated · Refresh
+        </button>
+      </div>
+
+      <aside id="selected-node-card" class="selected-node-card" role="status" aria-live="polite" hidden>
+        <strong id="selected-node-title" class="selected-node-title">Selected node</strong>
+        <span id="selected-node-path" class="selected-node-path"></span>
+        <span id="selected-node-details" class="selected-node-details"></span>
+        <div class="inspector-actions">
+          <button id="btn-open-folder" type="button" class="hud-btn">Open Folder</button>
+          <button id="btn-open-explorer" type="button" class="hud-btn">Open in Explorer</button>
+          <button id="btn-preview-clean" type="button" class="hud-btn hud-btn-primary">
+            Preview Clean
+          </button>
+        </div>
+      </aside>
+
+      <aside id="map-hover-callout" class="map-hover-callout" aria-hidden="true" hidden>
+        <strong id="map-hover-name"></strong>
+        <span id="map-hover-category"></span>
+        <span id="map-hover-size"></span>
+      </aside>
+
+      <aside
+        id="clean-drawer"
+        class="clean-drawer"
+        hidden
+        aria-label="Deterministic Cleaner Preview"
+      >
+        <div class="drawer-header">
+          <div class="drawer-title-group">
+            <span class="drawer-badge">DRY-RUN PREVIEW</span>
+            <h2 class="drawer-title">Deterministic System Cleaner</h2>
+          </div>
+          <button
+            id="btn-drawer-close"
+            type="button"
+            class="hud-btn"
+            aria-label="Close Cleaner Preview"
+          >
+            Close
+          </button>
+        </div>
+
+        <div id="drawer-metrics" class="drawer-metrics"></div>
+        <div id="drawer-rules" class="drawer-rules"></div>
+
+        <div id="confirm-clean-panel" class="confirm-clean-panel" hidden>
+          <p id="confirm-clean-summary" class="confirm-clean-summary"></p>
+          <div class="drawer-actions">
+            <button id="btn-cancel-clean" type="button" class="hud-btn">Cancel</button>
+            <button id="btn-confirm-clean" type="button" class="hud-btn hud-btn-danger">
+              Confirm and Execute
+            </button>
+          </div>
+        </div>
+
+        <details id="audit-history-panel" class="audit-panel">
+          <summary>SQLite Audit History</summary>
+          <div class="audit-header">
+            <span class="audit-note">Recent cleaner runs and process-guard outcomes</span>
+            <button id="btn-refresh-audit" type="button" class="hud-btn">Refresh History</button>
+          </div>
+          <div id="audit-history-list" class="audit-history-list"></div>
+        </details>
+
+        <div class="drawer-footer">
+          <div class="drawer-notes">
+            <span class="drawer-safelist-note">
+              Protected by Compile-Time Hardcoded Safelist (System32, WinSxS, Program Files, $MFT)
+            </span>
+            <span id="drawer-audit-path" class="drawer-audit-path"></span>
+          </div>
+          <div class="drawer-actions">
+            <button id="btn-refresh-preview" type="button" class="hud-btn hud-btn-primary">
+              Refresh Preview
+            </button>
+            <button id="btn-execute-clean" type="button" class="hud-btn hud-btn-danger">
+              Review Cleanup
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="CoreClean Context Menu" hidden>
+        <div class="context-menu-heading">CoreClean Context Menu</div>
+        <button type="button" role="menuitem" data-context-action="open-folder">Open Folder</button>
+        <button type="button" role="menuitem" data-context-action="open-explorer">Open in Explorer</button>
+        <button type="button" role="menuitem" data-context-action="copy-path">Copy Path</button>
+        <span class="context-menu-separator" aria-hidden="true"></span>
+        <button type="button" role="menuitem" data-context-action="preview-clean">Preview Clean</button>
+        <button type="button" role="menuitem" data-context-action="inspect">Inspect Details</button>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

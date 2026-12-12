@@ -1,0 +1,2244 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  GPU_NODE_FLOATS,
+  validateGpuNodeMetadataBuffers,
+  wrapGpuNodeBuffer,
+} from "../types/ipc";
+import type { GpuNodeMetadataBuffers } from "../types/ipc";
+
+const BACKGROUND_VERTEX_SHADER_SOURCE = `#version 300 es
+precision highp float;
+
+const vec2 QUAD_POS[4] = vec2[4](
+  vec2(-1.0, -1.0),
+  vec2( 1.0, -1.0),
+  vec2(-1.0,  1.0),
+  vec2( 1.0,  1.0)
+);
+
+out vec2 v_uv;
+
+void main() {
+  vec2 pos = QUAD_POS[gl_VertexID];
+  v_uv = pos * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
+}
+`;
+
+const BACKGROUND_FRAGMENT_SHADER_SOURCE = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform vec2 u_resolution;
+uniform vec2 u_camera_center;
+uniform float u_time;
+uniform float u_discharge_age;
+uniform float u_aspect_ratio;
+uniform float u_zoom;
+uniform float u_pitch;
+uniform float u_yaw;
+
+out vec4 out_color;
+
+float gridLine(vec2 coord, float spacing, float thickness) {
+  vec2 p = coord / spacing;
+  vec2 grid = abs(fract(p - 0.5) - 0.5) / fwidth(p);
+  float line = min(grid.x, grid.y);
+  return 1.0 - smoothstep(0.0, thickness, line);
+}
+
+float trace(vec2 uv, vec2 start, vec2 finish, float width) {
+  vec2 segment = finish - start;
+  float t = clamp(dot(uv - start, segment) / max(dot(segment, segment), 0.0001), 0.0, 1.0);
+  return 1.0 - smoothstep(width, width * 2.0, length(uv - (start + segment * t)));
+}
+
+void main() {
+  vec2 px = v_uv * u_resolution;
+  vec2 centerOffset = (px - 0.5 * u_resolution) / max(u_resolution.y, 1.0);
+  vec2 screenUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec2 viewportPos = vec2(
+    (screenUv.x - 0.5) * u_aspect_ratio,
+    0.5 - screenUv.y
+  ) / u_zoom;
+  float cos_yaw = cos(u_yaw);
+  float sin_yaw = sin(u_yaw);
+  float cos_pitch = max(cos(u_pitch), 0.0001);
+  vec2 worldOffset = vec2(
+    cos_yaw * viewportPos.x + sin_yaw * viewportPos.y / cos_pitch,
+    -sin_yaw * viewportPos.x + cos_yaw * viewportPos.y / cos_pitch
+  );
+  vec2 worldPos = u_camera_center + vec2(worldOffset.x, -worldOffset.y);
+  vec3 color = mix(
+    vec3(0.028, 0.036, 0.058),
+    vec3(0.050, 0.064, 0.096),
+    exp(-2.4 * dot(centerOffset, centerOffset))
+  );
+  float minorGrid = gridLine(px, 48.0, 1.0);
+  float majorGrid = gridLine(px, 192.0, 1.15);
+  color += vec3(0.032, 0.062, 0.096) * minorGrid * 0.22;
+  color += vec3(0.058, 0.132, 0.198) * majorGrid * 0.22;
+  const vec2 PACKAGE_MIN = vec2(0.045, 0.105);
+  const vec2 PACKAGE_MAX = vec2(0.955, 0.895);
+  const vec2 CONTENT_MIN = vec2(0.08, 0.15);
+  const vec2 CONTENT_MAX = vec2(0.92, 0.85);
+  float insidePackage =
+    step(PACKAGE_MIN.x, worldPos.x) * step(worldPos.x, PACKAGE_MAX.x)
+    * step(PACKAGE_MIN.y, worldPos.y) * step(worldPos.y, PACKAGE_MAX.y);
+  float insideContent =
+    step(CONTENT_MIN.x, worldPos.x) * step(worldPos.x, CONTENT_MAX.x)
+    * step(CONTENT_MIN.y, worldPos.y) * step(worldPos.y, CONTENT_MAX.y);
+  float packageScale = u_resolution.y * u_zoom;
+  vec2 packageEdgePx = min(worldPos - PACKAGE_MIN, PACKAGE_MAX - worldPos) * packageScale;
+  vec2 contentEdgePx = min(worldPos - CONTENT_MIN, CONTENT_MAX - worldPos) * packageScale;
+  float packageRim = (1.0 - smoothstep(1.0, 2.5, min(packageEdgePx.x, packageEdgePx.y))) * insidePackage;
+  float contentRim = (1.0 - smoothstep(0.8, 2.0, min(contentEdgePx.x, contentEdgePx.y))) * insideContent;
+  float bezel = insidePackage * (1.0 - insideContent);
+  color = mix(color, vec3(0.035, 0.044, 0.067), insidePackage * 0.68);
+  color = mix(color, vec3(0.064, 0.078, 0.108), bezel * 0.92);
+  color += vec3(0.20, 0.34, 0.47) * packageRim * 0.62;
+  color += vec3(0.12, 0.19, 0.28) * contentRim * 0.62;
+
+  float traceWidth = 1.0 / max(packageScale, 1.0);
+  float traceMask =
+    trace(worldPos, vec2(0.075, 0.13), vec2(0.925, 0.13), traceWidth) +
+    trace(worldPos, vec2(0.075, 0.87), vec2(0.925, 0.87), traceWidth) +
+    trace(worldPos, vec2(0.065, 0.13), vec2(0.065, 0.87), traceWidth) +
+    trace(worldPos, vec2(0.935, 0.13), vec2(0.935, 0.87), traceWidth);
+  float fiducials =
+    trace(worldPos, vec2(0.045, 0.105), vec2(0.075, 0.105), traceWidth) +
+    trace(worldPos, vec2(0.045, 0.105), vec2(0.045, 0.135), traceWidth) +
+    trace(worldPos, vec2(0.955, 0.105), vec2(0.925, 0.105), traceWidth) +
+    trace(worldPos, vec2(0.955, 0.105), vec2(0.955, 0.135), traceWidth) +
+    trace(worldPos, vec2(0.045, 0.895), vec2(0.075, 0.895), traceWidth) +
+    trace(worldPos, vec2(0.045, 0.895), vec2(0.045, 0.865), traceWidth) +
+    trace(worldPos, vec2(0.955, 0.895), vec2(0.925, 0.895), traceWidth) +
+    trace(worldPos, vec2(0.955, 0.895), vec2(0.955, 0.865), traceWidth);
+  float diePixelSpan = min(PACKAGE_MAX.x - PACKAGE_MIN.x, PACKAGE_MAX.y - PACKAGE_MIN.y) * packageScale;
+  float traceLod = smoothstep(700.0, 1300.0, diePixelSpan);
+  float routePulse = 0.5 + 0.5 * sin(u_time * 2.0 + v_uv.x * 18.0 + v_uv.y * 10.0);
+  color += vec3(0.10, 0.39, 0.50) * traceMask * (0.25 + 0.13 * routePulse) * traceLod;
+  color += vec3(0.23, 0.54, 0.68) * fiducials * 0.48;
+  float viaMask =
+    exp(-length(worldPos - vec2(0.065, 0.13)) * packageScale * 0.8) +
+    exp(-length(worldPos - vec2(0.935, 0.13)) * packageScale * 0.8) +
+    exp(-length(worldPos - vec2(0.065, 0.87)) * packageScale * 0.8) +
+    exp(-length(worldPos - vec2(0.935, 0.87)) * packageScale * 0.8);
+  color += vec3(0.18, 0.53, 0.61) * viaMask * (0.12 + 0.05 * routePulse) * traceLod;
+
+  float padSegmentX = 1.0 - smoothstep(
+    0.20,
+    0.34,
+    abs(fract((worldPos.x - 0.095) * 52.0) - 0.5)
+  );
+  float padSegmentY = 1.0 - smoothstep(
+    0.19,
+    0.32,
+    abs(fract((worldPos.y - 0.15) * 42.0) - 0.5)
+  );
+  float horizontalPadRow =
+    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.y - 0.119))) +
+    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.y - 0.881)));
+  float verticalPadRow =
+    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.x - 0.054))) +
+    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.x - 0.946)));
+  float contactPads = clamp(
+    horizontalPadRow * padSegmentX * step(0.09, worldPos.x) * step(worldPos.x, 0.91) +
+    verticalPadRow * padSegmentY * step(0.15, worldPos.y) * step(worldPos.y, 0.85),
+    0.0,
+    1.0
+  ) * (1.0 - insideContent);
+  color += vec3(0.94, 0.52, 0.19) * contactPads * 0.72;
+  color += vec3(1.0, 0.76, 0.42) * contactPads * (0.2 + 0.1 * routePulse);
+  float etchedMarkings =
+    trace(worldPos, vec2(0.34, 0.122), vec2(0.39, 0.122), traceWidth * 0.45) +
+    trace(worldPos, vec2(0.41, 0.122), vec2(0.42, 0.122), traceWidth * 0.35) +
+    trace(worldPos, vec2(0.44, 0.122), vec2(0.50, 0.122), traceWidth * 0.45) +
+    trace(worldPos, vec2(0.52, 0.122), vec2(0.53, 0.122), traceWidth * 0.35) +
+    trace(worldPos, vec2(0.55, 0.122), vec2(0.61, 0.122), traceWidth * 0.45);
+  color -= vec3(0.008, 0.018, 0.028) * etchedMarkings * 0.8;
+
+  float busRoute =
+    trace(worldPos, vec2(0.08, 0.36), vec2(0.92, 0.36), traceWidth * 0.75) +
+    trace(worldPos, vec2(0.08, 0.64), vec2(0.92, 0.64), traceWidth * 0.75) +
+    trace(worldPos, vec2(0.28, 0.16), vec2(0.28, 0.84), traceWidth * 0.7) +
+    trace(worldPos, vec2(0.72, 0.16), vec2(0.72, 0.84), traceWidth * 0.7);
+  float busPosition = fract(worldPos.x * 1.7 + worldPos.y * 0.9 - u_time * 0.16);
+  float busSignal = exp(-abs(busPosition - 0.5) * 46.0);
+  color += vec3(0.12, 0.55, 0.72) * busRoute * (0.12 + 0.48 * busSignal) * traceLod;
+
+  float pulseWave = 0.5 + 0.5 * sin((px.x + px.y) * 0.008 - u_time * 1.4);
+  color += vec3(0.220, 0.740, 0.970) * majorGrid * minorGrid
+    * (0.18 + 0.25 * pulseWave);
+
+  if (u_discharge_age >= 0.0 && u_discharge_age < 1.2) {
+    float radius = 1.2 * (1.0 - u_discharge_age / 1.2);
+    float ring = exp(-abs(length(centerOffset) - radius) * 48.0);
+    color += vec3(0.12, 0.72, 1.0) * ring * (1.0 - u_discharge_age / 1.2);
+  }
+
+  float vignette = smoothstep(1.15, 0.25, length(centerOffset));
+  color *= mix(0.62, 1.0, vignette);
+  out_color = vec4(color, 1.0);
+}
+`;
+
+const NODE_VERTEX_SHADER_SOURCE = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_box_vertex;
+layout(location = 1) in vec4 a_rect;
+layout(location = 2) in vec4 a_meta;
+layout(location = 3) in vec3 a_box_normal;
+layout(location = 4) in float a_node_height;
+
+uniform vec2 u_resolution;
+uniform float u_zoom;
+uniform float u_inset_px;
+uniform float u_pitch;
+uniform float u_yaw;
+uniform float u_extrusion;
+uniform float u_is_3d;
+uniform float u_shadow_pass;
+uniform mat4 u_view_projection;
+
+out vec2 v_uv;
+out vec2 v_world_pos;
+out vec2 v_px_size;
+out vec3 v_normal;
+flat out vec4 v_meta;
+flat out float v_top_face;
+out float v_discharge;
+uniform float u_discharge_age;
+
+void main() {
+  float junk = mod(a_meta.z, 2.0);
+  float discharge_progress = clamp(u_discharge_age / 0.6, 0.0, 1.0);
+  float contraction = mix(1.0, 0.18, smoothstep(0.0, 1.0, discharge_progress) * junk);
+  vec2 rect_size = a_rect.zw * contraction;
+  float inset_world = min(
+    u_inset_px / max(u_resolution.y * u_zoom, 1.0),
+    min(rect_size.x, rect_size.y) * 0.18
+  );
+  rect_size = max(rect_size - vec2(2.0 * inset_world), vec2(0.000001));
+  vec2 rect_origin = a_rect.xy + (a_rect.zw * contraction - rect_size) * 0.5;
+  float shadow_world = 4.0 / max(u_resolution.y * u_zoom, 1.0);
+  vec2 shadow_size = rect_size + vec2(2.0 * shadow_world);
+  vec2 world_pos = mix(rect_origin, rect_origin - vec2(shadow_world), u_shadow_pass)
+    + a_box_vertex.xy * mix(rect_size, shadow_size, u_shadow_pass);
+  float z_base = min(max(a_meta.x - 1.0, 0.0) * 0.003, 0.015) * u_extrusion;
+  float z = z_base + a_box_vertex.z * a_node_height * u_extrusion * (1.0 - u_shadow_pass);
+  gl_Position = u_view_projection * vec4(world_pos, z, 1.0);
+  v_uv = a_box_vertex.xy;
+  v_world_pos = world_pos;
+  v_px_size = rect_size * vec2(u_resolution.y) * u_zoom;
+  vec3 normal = vec3(a_box_normal.x, -a_box_normal.y, a_box_normal.z);
+  float cos_yaw = cos(u_yaw);
+  float sin_yaw = sin(u_yaw);
+  vec2 yaw_normal = vec2(
+    normal.x * cos_yaw - normal.y * sin_yaw,
+    normal.x * sin_yaw + normal.y * cos_yaw
+  );
+  float cos_pitch = cos(u_pitch);
+  float sin_pitch = sin(u_pitch);
+  v_normal = normalize(vec3(
+    yaw_normal.x,
+    yaw_normal.y * cos_pitch + normal.z * sin_pitch,
+    -yaw_normal.y * sin_pitch + normal.z * cos_pitch
+  ));
+  v_meta = a_meta;
+  v_top_face = step(0.5, a_box_normal.z);
+  v_discharge = junk * smoothstep(0.0, 1.0, discharge_progress);
+}
+`;
+
+const NODE_FRAGMENT_SHADER_SOURCE = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+in vec2 v_world_pos;
+in vec2 v_px_size;
+in vec3 v_normal;
+flat in vec4 v_meta;
+flat in float v_top_face;
+in float v_discharge;
+
+uniform float u_time;
+uniform float u_discharge_age;
+uniform float u_highlight_junk;
+uniform float u_is_3d;
+uniform float u_shadow_pass;
+uniform float u_container_roof_pass;
+
+out vec4 out_color;
+
+void main() {
+  if (u_shadow_pass > 0.5) {
+    float edge_distance = min(min(v_uv.x, 1.0 - v_uv.x), min(v_uv.y, 1.0 - v_uv.y));
+    float shadow_edge_px = edge_distance * min(v_px_size.x, v_px_size.y);
+    float shadow_alpha = smoothstep(0.0, 4.0, shadow_edge_px) * 0.19 * u_is_3d;
+    out_color = vec4(vec3(0.004, 0.009, 0.016), shadow_alpha);
+    return;
+  }
+
+  float is_container = step(0.5, mod(floor(v_meta.z / 64.0), 2.0));
+  float is_top_face = v_top_face;
+  if (u_container_roof_pass > 0.5) {
+    if (is_container < 0.5 || is_top_face < 0.5) {
+      discard;
+    }
+  } else if (is_container > 0.5 && is_top_face > 0.5) {
+    discard;
+  }
+
+  float size_px = max(v_px_size.x, v_px_size.y);
+  float meso_lod = smoothstep(64.0, 112.0, size_px);
+  float micro_lod = smoothstep(208.0, 272.0, size_px);
+
+  vec3 category_color = vec3(0.22, 0.42, 0.54);
+  if (v_meta.y < 0.5) {
+    category_color = vec3(0.25, 0.37, 0.54);
+  } else if (v_meta.y < 1.5) {
+    category_color = vec3(0.40, 0.36, 0.56);
+  } else if (v_meta.y > 2.5) {
+    category_color = vec3(0.62, 0.43, 0.25);
+  }
+
+  vec3 light_direction = normalize(vec3(-0.42, 0.34, 0.84));
+  float diffuse = max(dot(normalize(v_normal), light_direction), 0.0);
+  float roof = smoothstep(0.56, 0.88, v_normal.z);
+  vec3 side_color = category_color * (0.28 + 0.42 * diffuse);
+  vec3 roof_color = category_color * (0.72 + 0.28 * diffuse);
+  vec3 color = mix(side_color, roof_color, roof);
+  float edge_distance = min(min(v_uv.x, 1.0 - v_uv.x), min(v_uv.y, 1.0 - v_uv.y));
+  float edge_px = edge_distance * min(v_px_size.x, v_px_size.y);
+  float border = 1.0 - smoothstep(0.35, 1.35, edge_px);
+  vec2 frontEdgePx = v_uv * v_px_size;
+  vec2 backEdgePx = (1.0 - v_uv) * v_px_size;
+  float specularBevel = 1.0 - smoothstep(0.35, 1.35, min(frontEdgePx.x, frontEdgePx.y));
+  float shadowBevel = 1.0 - smoothstep(0.35, 1.35, min(backEdgePx.x, backEdgePx.y));
+  float elevation = 0.94 + 0.12 * (1.0 - v_uv.y);
+  vec3 macro_color = roof_color * 0.92;
+  vec3 meso_color = roof_color * elevation;
+  vec3 micro_color = roof_color * (1.08 + 0.08 * (1.0 - v_uv.y));
+  color = mix(color, mix(macro_color, meso_color, meso_lod), roof);
+  color = mix(color, micro_color, micro_lod * roof);
+  color += vec3(0.11, 0.36, 0.49) * border * 0.42;
+  color += vec3(0.52, 0.76, 0.92) * specularBevel * roof * 0.42;
+  color -= vec3(0.025, 0.04, 0.055) * shadowBevel * (0.65 + 0.2 * u_is_3d);
+  float container_roof = is_container * is_top_face;
+  float container_border = border * container_roof;
+  color = mix(color, category_color * 0.62, container_roof * (1.0 - border) * 0.45);
+  color = mix(color, category_color * 1.12 + vec3(0.055), container_border * 0.78);
+  vec2 cacheCellPx = mod(v_uv * v_px_size, 36.0);
+  vec2 cacheEdgePx = min(cacheCellPx, 36.0 - cacheCellPx);
+  float cacheLines = 1.0 - smoothstep(0.55, 1.4, min(cacheEdgePx.x, cacheEdgePx.y));
+  float cacheLod = smoothstep(96.0, 220.0, min(v_px_size.x, v_px_size.y));
+  color = mix(color, color * 0.76, cacheLines * cacheLod * roof * 0.16);
+  vec2 routeCellPx = mod(v_uv * v_px_size, 72.0);
+  float horizontalRoute =
+    (1.0 - smoothstep(0.5, 1.4, abs(routeCellPx.y - 18.0)))
+    * smoothstep(8.0, 14.0, routeCellPx.x)
+    * (1.0 - smoothstep(56.0, 62.0, routeCellPx.x));
+  float verticalRoute =
+    (1.0 - smoothstep(0.5, 1.4, abs(routeCellPx.x - 54.0)))
+    * smoothstep(20.0, 26.0, routeCellPx.y)
+    * (1.0 - smoothstep(52.0, 58.0, routeCellPx.y));
+  float routeVia = exp(-length(routeCellPx - vec2(54.0, 18.0)) * 0.45);
+  color += vec3(0.10, 0.38, 0.50)
+    * clamp(horizontalRoute + verticalRoute, 0.0, 1.0) * cacheLod * 0.2;
+  color += vec3(0.19, 0.57, 0.69) * routeVia * cacheLod * 0.12;
+  float signal = 0.5 + 0.5 * sin(v_world_pos.x * 32.0 - u_time * 5.2 + v_world_pos.y * 11.0);
+  color += vec3(0.16, 0.68, 0.86) * (1.0 - roof) * smoothstep(0.78, 0.98, signal) * 0.3;
+  float is_aggregate = step(0.5, mod(floor(v_meta.z / 16.0), 2.0));
+  vec2 array_cells = fract(v_uv * max(v_px_size / 10.0, vec2(1.0)));
+  float array_edges = step(array_cells.x, 0.035) + step(array_cells.y, 0.035);
+  color = mix(color, color * 0.68, clamp(array_edges, 0.0, 1.0) * is_aggregate * 0.24);
+
+  float is_junk = step(0.5, mod(v_meta.z, 2.0));
+  float junk_pulse = 0.5 + 0.5 * sin(u_time * 3.0);
+  float is_selected = step(0.5, mod(floor(v_meta.z / 8.0), 2.0));
+  color = mix(color, vec3(0.82, 0.20, 0.07), is_junk * u_highlight_junk * 0.24);
+  color += vec3(1.0, 0.31, 0.04) * is_junk * junk_pulse * border * u_highlight_junk * 0.8;
+  color += vec3(1.0, 0.56, 0.18) * is_junk * junk_pulse * border * u_highlight_junk * 0.45;
+  color += vec3(0.28, 0.86, 1.0) * is_selected * border * 1.8;
+  color = mix(color, vec3(0.018, 0.032, 0.052), v_discharge * 0.86);
+
+  if (u_discharge_age >= 0.0 && u_discharge_age < 1.2) {
+    float radius = 0.78 * (1.0 - u_discharge_age / 1.2);
+    float ring = exp(-abs(length(v_world_pos - vec2(0.5)) - radius) * 90.0);
+    color += vec3(0.12, 0.72, 1.0) * ring * (1.0 - u_discharge_age / 1.2);
+  }
+
+  float is_context_dimmed = step(0.5, mod(floor(v_meta.z / 32.0), 2.0));
+  float alpha = mix(1.0, 0.18, container_roof);
+  alpha = mix(alpha, 0.92, container_border);
+  float luminance = dot(color, vec3(0.24, 0.62, 0.14));
+  color = mix(color, vec3(luminance * 0.78), is_context_dimmed * 0.68);
+  alpha = mix(alpha, 0.28, is_context_dimmed);
+  out_color = vec4(color, alpha);
+}
+`;
+
+const INSTANCE_STRIDE_BYTES = 32;
+const DIE_PACKAGE_WIDTH = 0.91;
+const DIE_PACKAGE_HEIGHT = 0.79;
+const HIERARCHY_Z_STEP = 0.004;
+const MAX_HIERARCHY_BASE = 0.02;
+const MAX_EXTRUSION_HEIGHT = 0.17;
+const GPU_FLAG_CONTEXT_DIMMED = 32;
+
+function isWithinFocus(path: string, focusPath: string | null): boolean {
+  if (!focusPath) {
+    return true;
+  }
+  const focus = focusPath.replace(/\\+$/, "").toLowerCase();
+  const candidate = path.replace(/\\+$/, "").toLowerCase();
+  return candidate === focus || candidate.startsWith(`${focus}\\`);
+}
+
+function createBoxGeometry(): Float32Array {
+  const vertices: number[] = [];
+  const addFace = (
+    normal: readonly [number, number, number],
+    corners: readonly [
+      readonly [number, number, number],
+      readonly [number, number, number],
+      readonly [number, number, number],
+      readonly [number, number, number]
+    ]
+  ): void => {
+    for (const index of [0, 1, 2, 0, 2, 3]) {
+      vertices.push(...corners[index], ...normal);
+    }
+  };
+
+  addFace([0, 0, 1], [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]);
+  addFace([0, -1, 0], [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]);
+  addFace([0, 1, 0], [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]]);
+  addFace([-1, 0, 0], [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]]);
+  addFace([1, 0, 0], [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]]);
+  addFace([0, 0, -1], [[0, 1, 0], [1, 1, 0], [1, 0, 0], [0, 0, 0]]);
+  return new Float32Array(vertices);
+}
+
+const BOX_GEOMETRY = createBoxGeometry();
+
+function extrusionHeight(sizeBytes: number): number {
+  const gigabytes = Math.max(0, sizeBytes) / 1024 ** 3;
+  return Math.min(MAX_EXTRUSION_HEIGHT, 0.02 + Math.log2(1 + gigabytes) * 0.035);
+}
+
+function hierarchyBase(depth: number): number {
+  return Math.min(Math.max(0, depth - 1) * HIERARCHY_Z_STEP, MAX_HIERARCHY_BASE);
+}
+
+function updateViewProjection(
+  matrix: Float32Array,
+  cameraX: number,
+  cameraY: number,
+  zoom: number,
+  aspectRatio: number,
+  pitch: number,
+  yaw: number
+): void {
+  const cosYaw = Math.cos(yaw);
+  const sinYaw = Math.sin(yaw);
+  const cosPitch = Math.cos(pitch);
+  const sinPitch = Math.sin(pitch);
+  const scaleX = (2 * zoom) / Math.max(aspectRatio, 0.0001);
+  const scaleY = 2 * zoom;
+  const depthScale = 0.18;
+  const rotatedCenterY = -sinYaw * cameraX + cosYaw * cameraY;
+  matrix[0] = scaleX * cosYaw;
+  matrix[1] = scaleY * cosPitch * sinYaw;
+  matrix[2] = depthScale * sinPitch * sinYaw;
+  matrix[3] = 0;
+  matrix[4] = scaleX * sinYaw;
+  matrix[5] = -scaleY * cosPitch * cosYaw;
+  matrix[6] = -depthScale * sinPitch * cosYaw;
+  matrix[7] = 0;
+  matrix[8] = 0;
+  matrix[9] = scaleY * sinPitch;
+  matrix[10] = -depthScale * cosPitch;
+  matrix[11] = 0;
+  matrix[12] = -scaleX * (cosYaw * cameraX + sinYaw * cameraY);
+  matrix[13] = scaleY * cosPitch * rotatedCenterY;
+  matrix[14] = depthScale * sinPitch * rotatedCenterY;
+  matrix[15] = 1;
+}
+
+function projectPoint(
+  matrix: Float32Array,
+  x: number,
+  y: number,
+  z: number,
+  width: number,
+  height: number
+): { x: number; y: number; depth: number } {
+  const clipX = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+  const clipY = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+  const clipZ = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14];
+  const clipW = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+  const reciprocalW = 1 / Math.max(Math.abs(clipW), 0.0001);
+  return {
+    x: (clipX * reciprocalW * 0.5 + 0.5) * width,
+    y: (0.5 - clipY * reciprocalW * 0.5) * height,
+    depth: clipZ * reciprocalW,
+  };
+}
+
+function pointInPolygon(
+  x: number,
+  y: number,
+  polygon: ReadonlyArray<{ x: number; y: number }>
+): boolean {
+  let inside = false;
+  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index, index += 1) {
+    const currentPoint = polygon[index];
+    const previousPoint = polygon[previous];
+    const crosses =
+      currentPoint.y > y !== previousPoint.y > y &&
+      x <
+        ((previousPoint.x - currentPoint.x) * (y - currentPoint.y)) /
+          (previousPoint.y - currentPoint.y) +
+          currentPoint.x;
+    if (crosses) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function formatLabelBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) {
+    return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  }
+  if (bytes >= 1024 ** 2) {
+    return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  source: string
+): WebGLShader {
+  const shader = gl.createShader(type);
+  if (!shader) {
+    throw new Error("Failed to allocate WebGL2 shader object.");
+  }
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(shader) ?? "Unknown shader compile error";
+    gl.deleteShader(shader);
+    throw new Error(`WebGL2 shader compilation failed: ${info}`);
+  }
+  return shader;
+}
+
+function createProgram(
+  gl: WebGL2RenderingContext,
+  vertexSource: string,
+  fragmentSource: string
+): WebGLProgram {
+  const vertexShader = compileShader(gl, gl.VERTEX_SHADER, vertexSource);
+  const fragmentShader = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+  const program = gl.createProgram();
+  if (!program) {
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
+    throw new Error("Failed to allocate WebGL2 shader program.");
+  }
+
+  gl.attachShader(program, vertexShader);
+  gl.attachShader(program, fragmentShader);
+  gl.linkProgram(program);
+  gl.deleteShader(vertexShader);
+  gl.deleteShader(fragmentShader);
+
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(program) ?? "Unknown program link error";
+    gl.deleteProgram(program);
+    throw new Error(`WebGL2 program linking failed: ${info}`);
+  }
+  return program;
+}
+
+export interface SiliconRendererOptions {
+  canvas: HTMLCanvasElement;
+  labelCanvas: HTMLCanvasElement;
+  onStatusChange: (text: string, healthy: boolean) => void;
+  onNodeHover: (node: GpuNodeRect | null, clientX: number, clientY: number) => void;
+  onNodeSelect: (node: GpuNodeRect | null, clientX: number, clientY: number) => void;
+  onNodeContextMenu: (node: GpuNodeRect | null, clientX: number, clientY: number) => void;
+  onPathChange: (path: string, depth: number) => void;
+  onLoadStateChange: (message: string | null) => void;
+  onViewModeChange: (mode: "2d" | "3d") => void;
+  onOrbitHintChange: (active: boolean) => void;
+}
+
+export interface GpuNodeRect {
+  nodeIndex: number;
+  parentNodeIndex: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  name: string;
+  sizeBytes: number;
+  path: string;
+  category: string;
+  junk: boolean;
+  reclaimable: boolean;
+  isAggregate: boolean;
+  isDirectory: boolean;
+}
+
+interface GpuNodeMetadata {
+  name: string;
+  sizeBytes: number;
+  path: string;
+  category: string;
+  junk: boolean;
+  reclaimable: boolean;
+  isDirectory: boolean;
+  isAggregate: boolean;
+  parentNodeIndex: number;
+}
+
+const CATEGORY_NAMES = ["System", "Applications", "User Data", "Media/Games"];
+
+export class SiliconGridRenderer {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly labelCanvas: HTMLCanvasElement;
+  private readonly labelContext: CanvasRenderingContext2D;
+  private readonly onStatusChange: (text: string, healthy: boolean) => void;
+  private readonly onNodeHover: SiliconRendererOptions["onNodeHover"];
+  private readonly onNodeSelect: SiliconRendererOptions["onNodeSelect"];
+  private readonly onNodeContextMenu: SiliconRendererOptions["onNodeContextMenu"];
+  private readonly onPathChange: SiliconRendererOptions["onPathChange"];
+  private readonly onLoadStateChange: SiliconRendererOptions["onLoadStateChange"];
+  private readonly onViewModeChange: SiliconRendererOptions["onViewModeChange"];
+  private readonly onOrbitHintChange: SiliconRendererOptions["onOrbitHintChange"];
+  private gl: WebGL2RenderingContext | null = null;
+  private backgroundProgram: WebGLProgram | null = null;
+  private nodeProgram: WebGLProgram | null = null;
+  private backgroundVao: WebGLVertexArrayObject | null = null;
+  private nodeVao: WebGLVertexArrayObject | null = null;
+  private boxGeometryBuffer: WebGLBuffer | null = null;
+  private instanceBuffer: WebGLBuffer | null = null;
+  private nodeHeightBuffer: WebGLBuffer | null = null;
+  private backgroundResolutionLoc: WebGLUniformLocation | null = null;
+  private backgroundCameraLoc: WebGLUniformLocation | null = null;
+  private backgroundAspectLoc: WebGLUniformLocation | null = null;
+  private backgroundTimeLoc: WebGLUniformLocation | null = null;
+  private backgroundDischargeLoc: WebGLUniformLocation | null = null;
+  private backgroundZoomLoc: WebGLUniformLocation | null = null;
+  private backgroundPitchLoc: WebGLUniformLocation | null = null;
+  private backgroundYawLoc: WebGLUniformLocation | null = null;
+  private nodeResolutionLoc: WebGLUniformLocation | null = null;
+  private nodeZoomLoc: WebGLUniformLocation | null = null;
+  private nodePitchLoc: WebGLUniformLocation | null = null;
+  private nodeYawLoc: WebGLUniformLocation | null = null;
+  private nodeExtrusionLoc: WebGLUniformLocation | null = null;
+  private nodeIs3dLoc: WebGLUniformLocation | null = null;
+  private nodeShadowPassLoc: WebGLUniformLocation | null = null;
+  private nodeContainerRoofPassLoc: WebGLUniformLocation | null = null;
+  private nodeViewProjectionLoc: WebGLUniformLocation | null = null;
+  private nodeTimeLoc: WebGLUniformLocation | null = null;
+  private nodeDischargeLoc: WebGLUniformLocation | null = null;
+  private nodeHighlightJunkLoc: WebGLUniformLocation | null = null;
+  private nodeInsetLoc: WebGLUniformLocation | null = null;
+  private rafId: number | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private viewportTimer: number | null = null;
+  private startTimeMs = 0;
+  private lastFrameMs = 0;
+  private pixelWidth = 0;
+  private pixelHeight = 0;
+  private instanceCapacityBytes = 8192 * INSTANCE_STRIDE_BYTES;
+  private nodeHeightCapacityBytes = 8192 * Float32Array.BYTES_PER_ELEMENT;
+  private instanceCount = 0;
+  private sourceInstanceData: Float32Array | null = null;
+  private sourceNodeIndices: number[] | null = null;
+  private sourceNodeMetadata: GpuNodeMetadata[] | null = null;
+  private instanceData: Float32Array | null = null;
+  private instanceHeights: Float32Array | null = null;
+  private instanceNodeIndices: number[] = [];
+  private instanceNodeMetadata: GpuNodeMetadata[] = [];
+  private readonly visibleCategories = new Set([0, 1, 2, 3]);
+  private selectedNodeIndex: number | null = null;
+  private nodesDirty = false;
+  private contextLost = false;
+  private cameraX = 0.5;
+  private cameraY = 0.5;
+  private targetCameraX = 0.5;
+  private targetCameraY = 0.5;
+  private zoom = 1.0;
+  private targetZoom = 1.0;
+  private cameraDirty = false;
+  private viewMode: "2d" | "3d" = "2d";
+  private cameraPitch = 0;
+  private targetCameraPitch = 0;
+  private cameraYaw = 0;
+  private targetCameraYaw = 0;
+  private extrusion = 0;
+  private targetExtrusion = 0;
+  private transitionStartMs = -1;
+  private transitionFromPitch = 0;
+  private transitionFromExtrusion = 0;
+  private saved2dZoom = 1;
+  private viewProjectionMatrix = new Float32Array(16);
+  private pointerGesture: {
+    pointerId: number;
+    button: number;
+    mode: "pan" | "orbit" | "context";
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    lastTimeMs: number;
+    movedDistance: number;
+  } | null = null;
+  private suppressNativeContextUntil = 0;
+  private spaceHeld = false;
+  private orbitVelocityYaw = 0;
+  private orbitVelocityPitch = 0;
+  private suppressClickUntilMs = 0;
+  private overlayDirty = true;
+  private highlightJunk = true;
+  private navigation: Array<{ path: string; rootId: number; rect?: GpuNodeRect }> = [];
+  private volumeRootPath = "C:\\";
+  private focusPath: string | null = null;
+  private overviewZoom = 1;
+  private cameraTransition: {
+    startMs: number;
+    fromX: number;
+    fromY: number;
+    fromZoom: number;
+    toX: number;
+    toY: number;
+    toZoom: number;
+  } | null = null;
+  private dischargeStartSec = -1;
+  private requestInFlight = false;
+  private refreshAfterRequest = false;
+  private viewportRevision = 0;
+  private gpuErrorActive = false;
+  private lastViewportRefreshMs = 0;
+  private loadMessage: string | null = null;
+  private hasFreshBuffer = false;
+  private pendingDischargeBuffer: {
+    buffer: ArrayBuffer;
+    metadata: GpuNodeMetadataBuffers;
+  } | null = null;
+
+  constructor(options: SiliconRendererOptions) {
+    this.canvas = options.canvas;
+    this.labelCanvas = options.labelCanvas;
+    const labelContext = this.labelCanvas.getContext("2d");
+    if (!labelContext) {
+      throw new Error("Failed to initialize the on-die text overlay.");
+    }
+    this.labelContext = labelContext;
+    this.onStatusChange = options.onStatusChange;
+    this.onNodeHover = options.onNodeHover;
+    this.onNodeSelect = options.onNodeSelect;
+    this.onNodeContextMenu = options.onNodeContextMenu;
+    this.onPathChange = options.onPathChange;
+    this.onLoadStateChange = options.onLoadStateChange;
+    this.onViewModeChange = options.onViewModeChange;
+    this.onOrbitHintChange = options.onOrbitHintChange;
+  }
+
+  public start(): void {
+    const gl = this.canvas.getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      depth: true,
+      stencil: false,
+      powerPreference: "high-performance",
+      preserveDrawingBuffer: false,
+    });
+
+    if (!gl) {
+      this.onStatusChange("Error — WebGL2 Unavailable", false);
+      throw new Error("WebGL2 context initialization failed.");
+    }
+
+    this.gl = gl;
+    this.initPipeline(gl);
+    this.bindEvents();
+    this.syncCanvasSize();
+    this.startTimeMs = performance.now();
+    this.lastFrameMs = this.startTimeMs;
+    this.onStatusChange("Ready — WebGL2 Online", true);
+    this.scheduleFrame();
+  }
+
+  public refreshGpuNodes(discharge = false): void {
+    this.selectedNodeIndex = null;
+    this.rebuildFilteredInstances();
+    this.onNodeSelect(null, 0, 0);
+    this.onNodeHover(null, 0, 0);
+    if (discharge) {
+      this.dischargeStartSec = (performance.now() - this.startTimeMs) * 0.001;
+    }
+    this.scheduleViewportRefresh();
+  }
+
+  public beginLoading(message: string): void {
+    this.viewportRevision += 1;
+    this.hasFreshBuffer = false;
+    this.loadMessage = message;
+    this.onLoadStateChange(message);
+  }
+
+  public cancelLoading(): void {
+    this.loadMessage = null;
+    this.hasFreshBuffer = false;
+    this.onLoadStateChange(null);
+  }
+
+  public setCategoryVisibility(categoryId: number, visible: boolean): void {
+    if (visible) {
+      this.visibleCategories.add(categoryId);
+    } else {
+      this.visibleCategories.delete(categoryId);
+    }
+    this.rebuildFilteredInstances();
+  }
+
+  public setHighlightJunk(enabled: boolean): void {
+    this.highlightJunk = enabled;
+  }
+
+  public setRootPath(path: string): void {
+    this.volumeRootPath = path.endsWith("\\") ? path : `${path}\\`;
+    this.returnToOverview();
+  }
+
+  public drillInto(node: GpuNodeRect, path: string): void {
+    if (!node.isDirectory || this.focusPath?.toLowerCase() === path.toLowerCase()) {
+      return;
+    }
+    if (this.focusPath === null) {
+      this.overviewZoom = this.zoom;
+    }
+    this.focusPath = path;
+    const visibleNodes = this.getVisibleNodeRects();
+    const nodesByIndex = new Map(visibleNodes.map((visibleNode) => [visibleNode.nodeIndex, visibleNode]));
+    const ancestry = [node];
+    let current = node;
+    const visited = new Set([node.nodeIndex]);
+    while (current.parentNodeIndex !== 5 && !visited.has(current.parentNodeIndex)) {
+      const parent = nodesByIndex.get(current.parentNodeIndex);
+      if (!parent?.isDirectory) {
+        break;
+      }
+      visited.add(parent.nodeIndex);
+      ancestry.push(parent);
+      current = parent;
+    }
+    ancestry.reverse();
+    this.navigation = [
+      { path: this.volumeRootPath, rootId: 5 },
+      ...ancestry.map((directory) => ({
+        path: directory.path,
+        rootId: directory.nodeIndex,
+        rect: directory,
+      })),
+    ];
+    this.rebuildFilteredInstances();
+    this.focusCameraOn(node);
+    this.onPathChange(path, this.navigation.length - 1);
+  }
+
+  public navigateToBreadcrumb(index: number): void {
+    const entry = this.navigation[index];
+    if (!entry) {
+      return;
+    }
+    this.navigation.length = index + 1;
+    if (index === 0 || !entry.rect) {
+      this.returnToOverview();
+      return;
+    }
+    this.focusPath = entry.path;
+    this.rebuildFilteredInstances();
+    this.focusCameraOn(entry.rect);
+    this.onPathChange(entry.path, index);
+  }
+
+  private getVisibleNodeRects(): GpuNodeRect[] {
+    const data = this.sourceInstanceData;
+    const indices = this.sourceNodeIndices;
+    const metadata = this.sourceNodeMetadata;
+    if (!data || !indices || !metadata) {
+      return [];
+    }
+    const nodes: GpuNodeRect[] = [];
+    for (let offset = 0; offset < data.length; offset += GPU_NODE_FLOATS) {
+      const position = offset / GPU_NODE_FLOATS;
+      const nodeMetadata = metadata[position];
+      const nodeIndex = indices[position];
+      if (!nodeMetadata || nodeIndex === undefined) {
+        continue;
+      }
+      nodes.push({
+        nodeIndex,
+        parentNodeIndex: nodeMetadata.parentNodeIndex,
+        x: data[offset],
+        y: data[offset + 1],
+        w: data[offset + 2],
+        h: data[offset + 3],
+        name: nodeMetadata.name,
+        sizeBytes: nodeMetadata.sizeBytes,
+        path: nodeMetadata.path,
+        category: nodeMetadata.category,
+        junk: nodeMetadata.junk,
+        reclaimable: nodeMetadata.reclaimable,
+        isAggregate: nodeMetadata.isAggregate,
+        isDirectory: nodeMetadata.isDirectory,
+      });
+    }
+    return nodes;
+  }
+
+  private focusCameraOn(node: GpuNodeRect): void {
+    const camera = this.getCameraForNode(node);
+    this.startCameraTransition(camera.x, camera.y, camera.zoom);
+  }
+
+  private getCameraForNode(node: GpuNodeRect): { x: number; y: number; zoom: number } {
+    const width = Math.max(1, this.canvas.clientWidth);
+    const height = Math.max(1, this.canvas.clientHeight);
+    const hudBottom = document.querySelector(".hud-stack")?.getBoundingClientRect().bottom ?? 0;
+    const legendTop = document.querySelector(".map-legend")?.getBoundingClientRect().top ?? height;
+    const safeTop = Math.max(16, hudBottom + 16);
+    const safeBottom = Math.min(height - 16, legendTop - 16);
+    const safeHeight = Math.max(1, safeBottom - safeTop);
+    const pitch = this.targetCameraPitch;
+    const yaw = this.targetCameraYaw;
+    const z = (hierarchyBase(this.getDepthForNode(node.nodeIndex)) +
+      extrusionHeight(node.sizeBytes)) * this.targetExtrusion;
+    const projectedWidth =
+      Math.abs(Math.cos(yaw)) * node.w + Math.abs(Math.sin(yaw)) * node.h;
+    const projectedHeight =
+      (Math.abs(Math.sin(yaw)) * node.w + Math.abs(Math.cos(yaw)) * node.h) *
+        Math.cos(pitch) +
+      z * Math.sin(pitch);
+    const zoomByWidth = (width * 0.78) / (height * Math.max(projectedWidth, 0.001));
+    const zoomByHeight = (safeHeight * 0.72) / (height * Math.max(projectedHeight, 0.001));
+    const zoom = Math.max(0.25, Math.min(64, zoomByWidth, zoomByHeight));
+    return {
+      x: node.x + node.w * 0.5,
+      y: node.y + node.h * 0.5 - z * 0.5 * Math.tan(pitch),
+      zoom,
+    };
+  }
+
+  private getDepthForNode(nodeIndex: number): number {
+    const source = this.sourceInstanceData;
+    const indices = this.sourceNodeIndices;
+    if (!source || !indices) {
+      return 1;
+    }
+    const index = indices.indexOf(nodeIndex);
+    return index < 0 ? 1 : source[index * GPU_NODE_FLOATS + 4];
+  }
+
+  private startCameraTransition(x: number, y: number, zoom: number): void {
+    this.targetCameraX = x;
+    this.targetCameraY = y;
+    this.targetZoom = zoom;
+    this.cameraTransition = {
+      startMs: performance.now(),
+      fromX: this.cameraX,
+      fromY: this.cameraY,
+      fromZoom: this.zoom,
+      toX: x,
+      toY: y,
+      toZoom: zoom,
+    };
+    this.cameraDirty = true;
+    this.overlayDirty = true;
+  }
+
+  private returnToOverview(): void {
+    this.focusPath = null;
+    this.navigation = [{ path: this.volumeRootPath, rootId: 5 }];
+    const fit = this.calculateFitCamera(this.targetCameraPitch, this.getMaximumNodeDepth());
+    this.overviewZoom = fit.zoom;
+    this.rebuildFilteredInstances();
+    this.startCameraTransition(0.5, fit.cameraY, fit.zoom);
+    this.onPathChange(this.volumeRootPath, 0);
+    this.scheduleViewportRefresh();
+  }
+
+  private calculateFitCamera(
+    pitch: number,
+    maximumDepth: number,
+    preferredZoom?: number
+  ): { zoom: number; cameraY: number } {
+    const width = Math.max(1, this.canvas.clientWidth);
+    const height = Math.max(1, this.canvas.clientHeight);
+    const hudBottom = document.querySelector(".hud-stack")?.getBoundingClientRect().bottom ?? 0;
+    const legendTop = document.querySelector(".map-legend")?.getBoundingClientRect().top ?? height;
+    let safeTop = Math.max(16, hudBottom + 16);
+    let safeBottom = Math.min(height - 16, legendTop - 16);
+    if (safeBottom <= safeTop) {
+      safeTop = 16;
+      safeBottom = height - 16;
+    }
+    const safeWidth = Math.max(1, width - 32);
+    const safeHeight = Math.max(1, safeBottom - safeTop);
+    const zoomToFitWidth = safeWidth / (height * DIE_PACKAGE_WIDTH);
+    const zoomToFitHeight = safeHeight / (height * DIE_PACKAGE_HEIGHT);
+    const baseZoom = Math.max(0.25, Math.min(zoomToFitWidth, zoomToFitHeight));
+    const maximumZ = this.targetExtrusion > 0
+      ? hierarchyBase(maximumDepth) + MAX_EXTRUSION_HEIGHT
+      : 0;
+    const projectedHeight =
+      DIE_PACKAGE_HEIGHT * Math.cos(pitch) + maximumZ * Math.sin(pitch);
+    const zoom = preferredZoom ?? Math.max(
+      0.25,
+      Math.min(64, baseZoom * (DIE_PACKAGE_HEIGHT / Math.max(projectedHeight, 0.1)))
+    );
+    const safeCenterY = (safeTop + safeBottom) * 0.5;
+    const cameraY =
+      0.5 -
+      (safeCenterY / height - 0.5) / zoom -
+      (maximumZ * 0.5 * Math.tan(pitch));
+    return { zoom, cameraY };
+  }
+
+  public resetCamera(): void {
+    if (this.viewMode !== "2d") {
+      this.setViewMode("2d");
+    } else {
+      this.targetCameraPitch = 0;
+      this.targetExtrusion = 0;
+      this.transitionFromPitch = this.cameraPitch;
+      this.transitionFromExtrusion = this.extrusion;
+      this.transitionStartMs = performance.now();
+    }
+    this.targetCameraYaw = 0;
+    this.orbitVelocityYaw = 0;
+    this.orbitVelocityPitch = 0;
+    this.navigateToBreadcrumb(0);
+  }
+
+  public setViewMode(mode: "2d" | "3d"): void {
+    if (mode === this.viewMode) {
+      return;
+    }
+
+    if (mode === "3d") {
+      this.saved2dZoom = this.targetZoom;
+      const pitch = (46 * Math.PI) / 180;
+      this.targetCameraPitch = pitch;
+      this.targetExtrusion = 1;
+      const focusedRect = this.navigation[this.navigation.length - 1]?.rect;
+      if (this.focusPath && focusedRect) {
+        const camera = this.getCameraForNode(focusedRect);
+        this.targetCameraX = camera.x;
+        this.targetCameraY = camera.y;
+        this.targetZoom = camera.zoom;
+      } else {
+        const fit = this.calculateFitCamera(pitch, this.getMaximumNodeDepth());
+        this.targetZoom = fit.zoom;
+        this.targetCameraY = fit.cameraY;
+      }
+    } else {
+      this.targetCameraPitch = 0;
+      this.targetExtrusion = 0;
+      this.targetCameraYaw = 0;
+      const focusedRect = this.navigation[this.navigation.length - 1]?.rect;
+      if (this.focusPath && focusedRect) {
+        const camera = this.getCameraForNode(focusedRect);
+        this.targetCameraX = camera.x;
+        this.targetCameraY = camera.y;
+        this.targetZoom = camera.zoom;
+      } else {
+        const fit = this.calculateFitCamera(
+          0,
+          this.getMaximumNodeDepth(),
+          this.saved2dZoom
+        );
+        this.targetZoom = fit.zoom;
+        this.targetCameraY = fit.cameraY;
+      }
+      this.orbitVelocityYaw = 0;
+      this.orbitVelocityPitch = 0;
+    }
+
+    this.viewMode = mode;
+    this.cameraTransition = null;
+    this.transitionFromPitch = this.cameraPitch;
+    this.transitionFromExtrusion = this.extrusion;
+    this.transitionStartMs = performance.now();
+    this.orbitVelocityYaw = 0;
+    this.orbitVelocityPitch = 0;
+    this.cameraDirty = true;
+    this.overlayDirty = true;
+    this.onOrbitHintChange(this.spaceHeld && this.viewMode === "3d");
+    this.onViewModeChange(mode);
+  }
+
+  public recenterCamera(): void {
+    this.targetCameraYaw = 0;
+    const pitch =
+      this.viewMode === "3d" ? (46 * Math.PI) / 180 : 0;
+    this.targetCameraPitch = pitch;
+    this.targetExtrusion = this.viewMode === "3d" ? 1 : 0;
+    this.transitionFromPitch = this.cameraPitch;
+    this.transitionFromExtrusion = this.extrusion;
+    this.transitionStartMs = performance.now();
+    this.returnToOverview();
+  }
+
+  private getMaximumNodeDepth(): number {
+    const data = this.sourceInstanceData;
+    if (!data) {
+      return 1;
+    }
+    let maximumDepth = 1;
+    for (let offset = 0; offset < data.length; offset += GPU_NODE_FLOATS) {
+      maximumDepth = Math.max(maximumDepth, data[offset + 4]);
+    }
+    return maximumDepth;
+  }
+
+  public dispose(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.viewportTimer !== null) {
+      window.clearTimeout(this.viewportTimer);
+      this.viewportTimer = null;
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    window.removeEventListener("keydown", this.handleViewModeKeydown);
+    window.removeEventListener("keyup", this.handleViewModeKeyup);
+    window.removeEventListener("blur", this.handleWindowBlur);
+    this.releaseResources();
+  }
+
+  private initPipeline(gl: WebGL2RenderingContext): void {
+    this.backgroundProgram = createProgram(
+      gl,
+      BACKGROUND_VERTEX_SHADER_SOURCE,
+      BACKGROUND_FRAGMENT_SHADER_SOURCE
+    );
+    this.nodeProgram = createProgram(gl, NODE_VERTEX_SHADER_SOURCE, NODE_FRAGMENT_SHADER_SOURCE);
+    this.backgroundVao = gl.createVertexArray();
+    this.nodeVao = gl.createVertexArray();
+    this.boxGeometryBuffer = gl.createBuffer();
+    this.instanceBuffer = gl.createBuffer();
+    this.nodeHeightBuffer = gl.createBuffer();
+    if (
+      !this.backgroundVao ||
+      !this.nodeVao ||
+      !this.boxGeometryBuffer ||
+      !this.instanceBuffer ||
+      !this.nodeHeightBuffer
+    ) {
+      throw new Error("Failed to allocate WebGL2 renderer buffers.");
+    }
+
+    this.backgroundResolutionLoc = gl.getUniformLocation(this.backgroundProgram, "u_resolution");
+    this.backgroundCameraLoc = gl.getUniformLocation(this.backgroundProgram, "u_camera_center");
+    this.backgroundAspectLoc = gl.getUniformLocation(this.backgroundProgram, "u_aspect_ratio");
+    this.backgroundTimeLoc = gl.getUniformLocation(this.backgroundProgram, "u_time");
+    this.backgroundDischargeLoc = gl.getUniformLocation(this.backgroundProgram, "u_discharge_age");
+    this.backgroundZoomLoc = gl.getUniformLocation(this.backgroundProgram, "u_zoom");
+    this.backgroundPitchLoc = gl.getUniformLocation(this.backgroundProgram, "u_pitch");
+    this.backgroundYawLoc = gl.getUniformLocation(this.backgroundProgram, "u_yaw");
+    this.nodeResolutionLoc = gl.getUniformLocation(this.nodeProgram, "u_resolution");
+    this.nodeZoomLoc = gl.getUniformLocation(this.nodeProgram, "u_zoom");
+    this.nodePitchLoc = gl.getUniformLocation(this.nodeProgram, "u_pitch");
+    this.nodeYawLoc = gl.getUniformLocation(this.nodeProgram, "u_yaw");
+    this.nodeExtrusionLoc = gl.getUniformLocation(this.nodeProgram, "u_extrusion");
+    this.nodeIs3dLoc = gl.getUniformLocation(this.nodeProgram, "u_is_3d");
+    this.nodeShadowPassLoc = gl.getUniformLocation(this.nodeProgram, "u_shadow_pass");
+    this.nodeContainerRoofPassLoc = gl.getUniformLocation(
+      this.nodeProgram,
+      "u_container_roof_pass"
+    );
+    this.nodeViewProjectionLoc = gl.getUniformLocation(this.nodeProgram, "u_view_projection");
+    this.nodeTimeLoc = gl.getUniformLocation(this.nodeProgram, "u_time");
+    this.nodeDischargeLoc = gl.getUniformLocation(this.nodeProgram, "u_discharge_age");
+    this.nodeHighlightJunkLoc = gl.getUniformLocation(this.nodeProgram, "u_highlight_junk");
+    this.nodeInsetLoc = gl.getUniformLocation(this.nodeProgram, "u_inset_px");
+
+    gl.bindVertexArray(this.nodeVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.boxGeometryBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, BOX_GEOMETRY, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 24, 12);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, this.instanceCapacityBytes, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, INSTANCE_STRIDE_BYTES, 0);
+    gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, INSTANCE_STRIDE_BYTES, 16);
+    gl.vertexAttribDivisor(2, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeHeightBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, this.nodeHeightCapacityBytes, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, Float32Array.BYTES_PER_ELEMENT, 0);
+    gl.vertexAttribDivisor(4, 1);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.clearDepth(1);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CW);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    this.nodesDirty = true;
+  }
+
+  private releaseResources(): void {
+    const gl = this.gl;
+    if (!gl) {
+      return;
+    }
+    if (this.backgroundVao) gl.deleteVertexArray(this.backgroundVao);
+    if (this.nodeVao) gl.deleteVertexArray(this.nodeVao);
+    if (this.boxGeometryBuffer) gl.deleteBuffer(this.boxGeometryBuffer);
+    if (this.instanceBuffer) gl.deleteBuffer(this.instanceBuffer);
+    if (this.nodeHeightBuffer) gl.deleteBuffer(this.nodeHeightBuffer);
+    if (this.backgroundProgram) gl.deleteProgram(this.backgroundProgram);
+    if (this.nodeProgram) gl.deleteProgram(this.nodeProgram);
+    this.backgroundVao = null;
+    this.nodeVao = null;
+    this.boxGeometryBuffer = null;
+    this.instanceBuffer = null;
+    this.nodeHeightBuffer = null;
+    this.backgroundProgram = null;
+    this.nodeProgram = null;
+  }
+
+  private bindEvents(): void {
+    this.resizeObserver = new ResizeObserver(() => {
+      this.syncCanvasSize();
+      this.scheduleViewportRefresh();
+    });
+    this.resizeObserver.observe(this.canvas);
+    this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
+    this.canvas.addEventListener("pointermove", this.handlePointerMove);
+    this.canvas.addEventListener("pointerdown", this.handlePointerDown);
+    this.canvas.addEventListener("pointerup", this.handlePointerUp);
+    this.canvas.addEventListener("pointercancel", this.handlePointerUp);
+    this.canvas.addEventListener("pointerleave", this.handlePointerLeave);
+    this.canvas.addEventListener("click", this.handleClick);
+    this.canvas.addEventListener("contextmenu", this.handleContextMenu);
+    window.addEventListener("keydown", this.handleViewModeKeydown);
+    window.addEventListener("keyup", this.handleViewModeKeyup);
+    window.addEventListener("blur", this.handleWindowBlur);
+    this.canvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      this.contextLost = true;
+      this.onStatusChange("Warning — WebGL2 Context Lost", false);
+    });
+    this.canvas.addEventListener("webglcontextrestored", () => {
+      if (!this.gl) {
+        return;
+      }
+      this.contextLost = false;
+      this.initPipeline(this.gl);
+      this.syncCanvasSize();
+      this.onStatusChange("Ready — WebGL2 Online", true);
+    });
+  }
+
+  private readonly handleWheel = (event: WheelEvent): void => {
+    event.preventDefault();
+    const bounds = this.canvas.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      return;
+    }
+    const cursorX = (event.clientX - bounds.left) / bounds.width - 0.5;
+    const cursorY = (event.clientY - bounds.top) / bounds.height - 0.5;
+    const aspectRatio = bounds.width / bounds.height;
+    const nextZoom = Math.min(64.0, Math.max(0.25, this.targetZoom * Math.exp(-event.deltaY * 0.001)));
+    const cosPitch = Math.max(Math.cos(this.targetCameraPitch), 0.2);
+    const cosYaw = Math.cos(this.targetCameraYaw);
+    const sinYaw = Math.sin(this.targetCameraYaw);
+    const anchorRotatedX = (cursorX * aspectRatio) / this.targetZoom;
+    const anchorRotatedY = -cursorY / (this.targetZoom * cosPitch);
+    const anchorOffsetX = cosYaw * anchorRotatedX + sinYaw * anchorRotatedY;
+    const anchorOffsetY = -sinYaw * anchorRotatedX + cosYaw * anchorRotatedY;
+    const anchorWorldX = this.targetCameraX + anchorOffsetX;
+    const anchorWorldY = this.targetCameraY - anchorOffsetY;
+    const nextRotatedX = (cursorX * aspectRatio) / nextZoom;
+    const nextRotatedY = -cursorY / (nextZoom * cosPitch);
+    const nextOffsetX = cosYaw * nextRotatedX + sinYaw * nextRotatedY;
+    const nextOffsetY = -sinYaw * nextRotatedX + cosYaw * nextRotatedY;
+    this.targetCameraX = anchorWorldX - nextOffsetX;
+    this.targetCameraY = anchorWorldY + nextOffsetY;
+    this.targetZoom = nextZoom;
+    this.cameraTransition = null;
+    if (this.focusPath && nextZoom <= Math.max(0.25, this.overviewZoom * 1.12)) {
+      this.returnToOverview();
+    }
+  };
+
+  private readonly handlePointerMove = (event: PointerEvent): void => {
+    const gesture = this.pointerGesture;
+    if (gesture?.pointerId === event.pointerId) {
+      const deltaX = event.clientX - gesture.x;
+      const deltaY = event.clientY - gesture.y;
+      gesture.x = event.clientX;
+      gesture.y = event.clientY;
+      gesture.movedDistance = Math.max(
+        gesture.movedDistance,
+        Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY)
+      );
+      if (gesture.mode === "context") {
+        return;
+      }
+      if (gesture.mode === "orbit") {
+        const elapsedMs = Math.max(event.timeStamp - gesture.lastTimeMs, 8);
+        const yawDelta = deltaX * 0.007;
+        const pitchDelta = -deltaY * 0.006;
+        this.targetCameraYaw += yawDelta;
+        this.targetCameraPitch = Math.max(
+          (12 * Math.PI) / 180,
+          Math.min((78 * Math.PI) / 180, this.targetCameraPitch + pitchDelta)
+        );
+        this.orbitVelocityYaw = Math.max(-1.5, Math.min(1.5, (yawDelta / elapsedMs) * 70));
+        this.orbitVelocityPitch = Math.max(-1.5, Math.min(1.5, (pitchDelta / elapsedMs) * 70));
+        gesture.lastTimeMs = event.timeStamp;
+      } else {
+        this.panCamera(deltaX, deltaY);
+      }
+      this.cameraTransition = null;
+      this.transitionStartMs = -1;
+      this.cameraDirty = true;
+      this.overlayDirty = true;
+      return;
+    }
+    this.onNodeHover(this.hitTest(event), event.clientX, event.clientY);
+  };
+
+  private readonly handlePointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0 && event.button !== 1 && event.button !== 2) {
+      return;
+    }
+    event.preventDefault();
+    let mode: "pan" | "orbit" | "context" = "pan";
+    if (event.button === 2) {
+      mode = "context";
+    } else if (this.viewMode === "3d" && (event.button === 1 || this.spaceHeld)) {
+      mode = "orbit";
+    }
+    this.pointerGesture = {
+      pointerId: event.pointerId,
+      button: event.button,
+      mode,
+      startX: event.clientX,
+      startY: event.clientY,
+      x: event.clientX,
+      y: event.clientY,
+      lastTimeMs: event.timeStamp,
+      movedDistance: 0,
+    };
+    if (mode === "orbit") {
+      this.orbitVelocityYaw = 0;
+      this.orbitVelocityPitch = 0;
+    }
+    this.canvas.setPointerCapture(event.pointerId);
+  };
+
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    const gesture = this.pointerGesture;
+    if (gesture?.pointerId !== event.pointerId) {
+      return;
+    }
+    if (gesture.movedDistance >= 4) {
+      this.suppressClickUntilMs = performance.now() + 180;
+    }
+    if (gesture.mode === "context") {
+      this.suppressNativeContextUntil = performance.now() + 500;
+      if (gesture.movedDistance < 4) {
+        this.onNodeContextMenu(this.hitTest(event), event.clientX, event.clientY);
+      }
+    }
+    if (this.canvas.hasPointerCapture(event.pointerId)) {
+      this.canvas.releasePointerCapture(event.pointerId);
+    }
+    this.pointerGesture = null;
+  };
+
+  private readonly handlePointerLeave = (): void => {
+    if (!this.pointerGesture) {
+      this.onNodeHover(null, 0, 0);
+    }
+  };
+
+  private panCamera(deltaX: number, deltaY: number): void {
+    const zoomHeight = Math.max(this.zoom * this.pixelHeight, 1);
+    const cosPitch = Math.max(Math.cos(this.cameraPitch), 0.2);
+    const rotatedX = deltaX / zoomHeight;
+    const rotatedY = -deltaY / (zoomHeight * cosPitch);
+    const cosYaw = Math.cos(this.cameraYaw);
+    const sinYaw = Math.sin(this.cameraYaw);
+    this.targetCameraX -= cosYaw * rotatedX + sinYaw * rotatedY;
+    this.targetCameraY -= sinYaw * rotatedX - cosYaw * rotatedY;
+  }
+
+  private readonly handleViewModeKeydown = (event: KeyboardEvent): void => {
+    if (event.ctrlKey || event.altKey || event.metaKey) {
+      return;
+    }
+    const target = event.target;
+    const isTextEntry =
+      target instanceof HTMLElement &&
+      (target.isContentEditable || target.matches("input, textarea, select, [role='textbox']"));
+    if (event.code === "Space") {
+      if (!isTextEntry && this.viewMode === "3d") {
+        event.preventDefault();
+        if (!this.spaceHeld) {
+          this.spaceHeld = true;
+          this.onOrbitHintChange(true);
+        }
+      }
+      return;
+    }
+    if (
+      target instanceof HTMLElement &&
+      (target.isContentEditable ||
+        target.matches("input, textarea, select, [role='textbox'], button"))
+    ) {
+      return;
+    }
+    if (event.key === "3") {
+      event.preventDefault();
+      this.setViewMode(this.viewMode === "2d" ? "3d" : "2d");
+    } else if (event.key === "Tab" && target === this.canvas) {
+      this.setViewMode(this.viewMode === "2d" ? "3d" : "2d");
+    }
+  };
+
+  private readonly handleViewModeKeyup = (event: KeyboardEvent): void => {
+    if (event.code === "Space" && this.spaceHeld) {
+      event.preventDefault();
+      this.spaceHeld = false;
+      this.onOrbitHintChange(false);
+    }
+  };
+
+  private readonly handleWindowBlur = (): void => {
+    this.spaceHeld = false;
+    this.onOrbitHintChange(false);
+    this.pointerGesture = null;
+    this.orbitVelocityYaw = 0;
+    this.orbitVelocityPitch = 0;
+  };
+
+  private readonly handleClick = (event: MouseEvent): void => {
+    if (performance.now() < this.suppressClickUntilMs) {
+      return;
+    }
+    const node = this.hitTest(event);
+    this.selectedNodeIndex = node ? node.nodeIndex : null;
+    this.rebuildFilteredInstances();
+    this.onNodeSelect(node, event.clientX, event.clientY);
+  };
+
+  private readonly handleContextMenu = (event: MouseEvent): void => {
+    event.preventDefault();
+    if (
+      this.pointerGesture?.mode === "context" ||
+      performance.now() < this.suppressNativeContextUntil
+    ) {
+      return;
+    }
+    this.onNodeContextMenu(this.hitTest(event), event.clientX, event.clientY);
+  };
+
+  private hitTest(event: MouseEvent): GpuNodeRect | null {
+    const data = this.instanceData;
+    const bounds = this.canvas.getBoundingClientRect();
+    if (!data || bounds.width <= 0 || bounds.height <= 0) {
+      return null;
+    }
+    const createNodeRect = (offset: number): GpuNodeRect => {
+      const labelIndex = offset / GPU_NODE_FLOATS;
+      const metadata = this.instanceNodeMetadata[labelIndex];
+      return {
+        nodeIndex: this.instanceNodeIndices[labelIndex],
+        parentNodeIndex: metadata?.parentNodeIndex ?? 5,
+        x: data[offset],
+        y: data[offset + 1],
+        w: data[offset + 2],
+        h: data[offset + 3],
+        name: metadata?.name ?? "",
+        sizeBytes: metadata?.sizeBytes ?? 0,
+        path: metadata?.path ?? "",
+        category: metadata?.category ?? "User Data",
+        junk: metadata?.junk ?? false,
+        reclaimable: metadata?.reclaimable ?? false,
+        isAggregate: metadata?.isAggregate ?? false,
+        isDirectory: metadata?.isDirectory ?? false,
+      };
+    };
+
+    if (this.viewMode === "3d") {
+      const pixelX = ((event.clientX - bounds.left) / bounds.width) * this.pixelWidth;
+      const pixelY = ((event.clientY - bounds.top) / bounds.height) * this.pixelHeight;
+      let closestNode: GpuNodeRect | null = null;
+      let closestDepth = Number.POSITIVE_INFINITY;
+      for (let offset = 0; offset < data.length; offset += GPU_NODE_FLOATS) {
+        const labelIndex = offset / GPU_NODE_FLOATS;
+        const metadata = this.instanceNodeMetadata[labelIndex];
+        if (!metadata) {
+          continue;
+        }
+        const x = data[offset];
+        const y = data[offset + 1];
+        const right = x + data[offset + 2];
+        const bottom = y + data[offset + 3];
+        const z =
+          (hierarchyBase(data[offset + 4]) + extrusionHeight(metadata.sizeBytes)) *
+          this.extrusion;
+        const roof = [
+          projectPoint(this.viewProjectionMatrix, x, y, z, this.pixelWidth, this.pixelHeight),
+          projectPoint(this.viewProjectionMatrix, right, y, z, this.pixelWidth, this.pixelHeight),
+          projectPoint(this.viewProjectionMatrix, right, bottom, z, this.pixelWidth, this.pixelHeight),
+          projectPoint(this.viewProjectionMatrix, x, bottom, z, this.pixelWidth, this.pixelHeight),
+        ];
+        if (!pointInPolygon(pixelX, pixelY, roof)) {
+          continue;
+        }
+        const depth = roof.reduce((sum, point) => sum + point.depth, 0) / roof.length;
+        if (depth < closestDepth) {
+          closestDepth = depth;
+          closestNode = createNodeRect(offset);
+        }
+      }
+      return closestNode;
+    }
+
+    const aspectRatio = bounds.width / bounds.height;
+    const worldX =
+      this.cameraX + (((event.clientX - bounds.left) / bounds.width - 0.5) * aspectRatio) / this.zoom;
+    const worldY =
+      this.cameraY + ((event.clientY - bounds.top) / bounds.height - 0.5) / this.zoom;
+    const minimumHeaderWorld = 28 / Math.max(1, this.pixelHeight * this.zoom);
+    for (let offset = data.length - GPU_NODE_FLOATS; offset >= 0; offset -= GPU_NODE_FLOATS) {
+      const node = createNodeRect(offset);
+      if (!node.isDirectory) {
+        continue;
+      }
+      const headerHeight = Math.min(
+        node.h * 0.45,
+        Math.max(node.h * 0.06, minimumHeaderWorld)
+      );
+      if (
+        worldX >= node.x &&
+        worldX <= node.x + node.w &&
+        worldY >= node.y &&
+        worldY <= node.y + headerHeight
+      ) {
+        return node;
+      }
+    }
+    for (let offset = data.length - GPU_NODE_FLOATS; offset >= 0; offset -= GPU_NODE_FLOATS) {
+      const x = data[offset];
+      const y = data[offset + 1];
+      const w = data[offset + 2];
+      const h = data[offset + 3];
+      if (worldX >= x && worldX <= x + w && worldY >= y && worldY <= y + h) {
+        return createNodeRect(offset);
+      }
+    }
+    return null;
+  }
+
+  private rebuildFilteredInstances(): void {
+    const source = this.sourceInstanceData;
+    const sourceNodeIndices = this.sourceNodeIndices;
+    const sourceNodeMetadata = this.sourceNodeMetadata;
+    if (!source || !sourceNodeIndices || !sourceNodeMetadata) {
+      this.instanceData = null;
+      this.instanceHeights = null;
+      this.instanceCount = 0;
+      this.instanceNodeIndices = [];
+      this.instanceNodeMetadata = [];
+      this.nodesDirty = true;
+      this.overlayDirty = true;
+      return;
+    }
+    const visible: number[] = [];
+    const visibleNodeIndices: number[] = [];
+    const visibleNodeMetadata: GpuNodeMetadata[] = [];
+    const visibleHeights: number[] = [];
+    for (let offset = 0; offset < source.length; offset += GPU_NODE_FLOATS) {
+      if (!this.visibleCategories.has(Math.round(source[offset + 5]))) {
+        continue;
+      }
+      const index = offset / GPU_NODE_FLOATS;
+      const metadata = sourceNodeMetadata[index];
+      if (!metadata || sourceNodeIndices[index] === undefined) {
+        continue;
+      }
+      visibleNodeIndices.push(sourceNodeIndices[index]);
+      visibleNodeMetadata.push(metadata);
+      visibleHeights.push(extrusionHeight(metadata.sizeBytes));
+      for (let field = 0; field < GPU_NODE_FLOATS; field += 1) {
+        visible.push(source[offset + field]);
+      }
+      if (!isWithinFocus(metadata.path, this.focusPath)) {
+        visible[visible.length - GPU_NODE_FLOATS + 6] += GPU_FLAG_CONTEXT_DIMMED;
+      }
+    }
+    const filtered = new Float32Array(visible);
+    for (let offset = 0; offset < filtered.length; offset += GPU_NODE_FLOATS) {
+      if (visibleNodeIndices[offset / GPU_NODE_FLOATS] === this.selectedNodeIndex) {
+        filtered[offset + 6] += 8;
+      }
+    }
+    this.instanceData = filtered;
+    this.instanceHeights = new Float32Array(visibleHeights);
+    this.instanceNodeIndices = visibleNodeIndices;
+    this.instanceNodeMetadata = visibleNodeMetadata;
+    this.instanceCount = filtered.length / GPU_NODE_FLOATS;
+    this.nodesDirty = true;
+    this.overlayDirty = true;
+  }
+
+  private syncCanvasSize(): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const nextWidth = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+    const nextHeight = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    if (nextWidth !== this.pixelWidth || nextHeight !== this.pixelHeight) {
+      this.pixelWidth = nextWidth;
+      this.pixelHeight = nextHeight;
+      this.canvas.width = nextWidth;
+      this.canvas.height = nextHeight;
+      this.labelCanvas.width = nextWidth;
+      this.labelCanvas.height = nextHeight;
+      this.gl?.viewport(0, 0, nextWidth, nextHeight);
+      this.overlayDirty = true;
+    }
+  }
+
+  private scheduleFrame(): void {
+    this.rafId = requestAnimationFrame((nowMs) => {
+      this.renderFrame(nowMs);
+      this.scheduleFrame();
+    });
+  }
+
+  private scheduleViewportRefresh(): void {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    this.viewportRevision += 1;
+    if (this.viewportTimer !== null) {
+      window.clearTimeout(this.viewportTimer);
+    }
+    this.viewportTimer = window.setTimeout(() => {
+      this.viewportTimer = null;
+      void this.fetchVisibleGpuNodes();
+    }, 100);
+  }
+
+  private getLayoutViewport(): {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    zoom: number;
+    viewportWidth: number;
+    viewportHeight: number;
+  } {
+    const aspectRatio = this.pixelWidth / Math.max(1, this.pixelHeight);
+    const useTiltedBounds =
+      this.viewMode === "3d" || this.cameraPitch > 0.001 || this.targetCameraPitch > 0.001;
+    const pitch = useTiltedBounds ? this.cameraPitch : 0;
+    const yaw = useTiltedBounds ? this.cameraYaw : 0;
+    const cosPitch = Math.max(Math.cos(pitch), 0.2);
+    const sinPitch = Math.sin(pitch);
+    const cosYaw = Math.cos(yaw);
+    const sinYaw = Math.sin(yaw);
+    const maximumZ =
+      useTiltedBounds
+        ? (hierarchyBase(this.getMaximumNodeDepth()) + MAX_EXTRUSION_HEIGHT) *
+          Math.max(this.extrusion, this.targetExtrusion)
+        : 0;
+    const bounds = {
+      left: Number.POSITIVE_INFINITY,
+      top: Number.POSITIVE_INFINITY,
+      right: Number.NEGATIVE_INFINITY,
+      bottom: Number.NEGATIVE_INFINITY,
+    };
+    for (const ndcX of [-1, 1]) {
+      for (const ndcY of [-1, 1]) {
+        for (const z of [0, maximumZ]) {
+          const rotatedX = (ndcX * aspectRatio) / (2 * this.zoom);
+          const rotatedY =
+            (ndcY / (2 * this.zoom) - z * sinPitch) / cosPitch;
+          const x =
+            this.cameraX + cosYaw * rotatedX + sinYaw * rotatedY;
+          const y =
+            this.cameraY - (-sinYaw * rotatedX + cosYaw * rotatedY);
+          bounds.left = Math.min(bounds.left, x);
+          bounds.right = Math.max(bounds.right, x);
+          bounds.top = Math.min(bounds.top, y);
+          bounds.bottom = Math.max(bounds.bottom, y);
+        }
+      }
+    }
+    return {
+      ...bounds,
+      zoom: this.zoom * cosPitch,
+      viewportWidth: this.pixelWidth,
+      viewportHeight: this.pixelHeight,
+    };
+  }
+
+  private async fetchVisibleGpuNodes(): Promise<void> {
+    if (this.requestInFlight) {
+      this.refreshAfterRequest = true;
+      return;
+    }
+    this.requestInFlight = true;
+    const revision = this.viewportRevision;
+    const viewport = this.getLayoutViewport();
+    let requestedLayoutRevision: number | null = null;
+    try {
+      requestedLayoutRevision = await invoke<number>("get_gpu_layout_revision");
+      const [buffer, metadata] = await Promise.all([
+        invoke<ArrayBuffer>("get_visible_gpu_nodes", { viewport }),
+        invoke<GpuNodeMetadataBuffers>("get_visible_gpu_node_metadata", { viewport }),
+      ]);
+      const latestLayoutRevision = await invoke<number>("get_gpu_layout_revision");
+      if (
+        requestedLayoutRevision !== latestLayoutRevision ||
+        metadata.layoutRevision !== requestedLayoutRevision
+      ) {
+        this.refreshAfterRequest = true;
+        return;
+      }
+      if (revision === this.viewportRevision) {
+        this.setGpuNodeBuffer(buffer, metadata);
+        if (this.gpuErrorActive) {
+          this.gpuErrorActive = false;
+          this.onStatusChange("Ready — WebGL2 Online", true);
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("GPU metadata is temporarily unavailable")) {
+        this.refreshAfterRequest = true;
+        return;
+      }
+      if (requestedLayoutRevision !== null) {
+        try {
+          const currentLayoutRevision = await invoke<number>("get_gpu_layout_revision");
+          if (currentLayoutRevision !== requestedLayoutRevision) {
+            this.refreshAfterRequest = true;
+            return;
+          }
+        } catch (revisionError) {
+          const revisionMessage =
+            revisionError instanceof Error ? revisionError.message : String(revisionError);
+          this.gpuErrorActive = true;
+          this.onStatusChange(
+            `GPU layout error: ${message}; layout revision check failed: ${revisionMessage}`,
+            false
+          );
+          this.cancelLoading();
+          return;
+        }
+      }
+      this.gpuErrorActive = true;
+      this.onStatusChange(`GPU layout error: ${message}`, false);
+      this.cancelLoading();
+    } finally {
+      this.requestInFlight = false;
+      if (this.refreshAfterRequest) {
+        this.refreshAfterRequest = false;
+        this.scheduleViewportRefresh();
+      }
+    }
+  }
+
+  private setGpuNodeBuffer(buffer: ArrayBuffer, metadata: GpuNodeMetadataBuffers): void {
+    const instanceData = wrapGpuNodeBuffer(buffer);
+    const nodeCount = instanceData.length / GPU_NODE_FLOATS;
+    validateGpuNodeMetadataBuffers(nodeCount, metadata);
+    if (this.dischargeStartSec >= 0 &&
+        (performance.now() - this.startTimeMs) * 0.001 - this.dischargeStartSec < 0.55) {
+      this.pendingDischargeBuffer = { buffer, metadata };
+      return;
+    }
+    this.applyGpuNodeBuffer(instanceData, metadata);
+  }
+
+  private applyGpuNodeBuffer(
+    instanceData: Float32Array,
+    metadataBuffers: GpuNodeMetadataBuffers
+  ): void {
+    const nodeCount = instanceData.length / GPU_NODE_FLOATS;
+    validateGpuNodeMetadataBuffers(nodeCount, metadataBuffers);
+    const metadata = metadataBuffers.labels.map((label, index): GpuNodeMetadata => {
+      const fields = label.split("\0");
+      if (
+        fields.length !== 9 ||
+        fields[0].length === 0 ||
+        fields[2].length === 0 ||
+        fields.slice(4, 8).some((field) => field !== "0" && field !== "1")
+      ) {
+        throw new Error(`Invalid visible GPU metadata at index ${index}.`);
+      }
+      const sizeBytes = Number(fields[1]);
+      const categoryId = Number(fields[3]);
+      const parentNodeIndex = Number(fields[8]);
+      if (
+        !Number.isFinite(sizeBytes) ||
+        sizeBytes < 0 ||
+        !Number.isInteger(categoryId) ||
+        categoryId < 0 ||
+        categoryId > 3 ||
+        !Number.isSafeInteger(parentNodeIndex) ||
+        parentNodeIndex < 0
+      ) {
+        throw new Error(`Invalid visible GPU metadata values at index ${index}.`);
+      }
+      return {
+        name: fields[0],
+        sizeBytes,
+        path: fields[2],
+        category: CATEGORY_NAMES[categoryId],
+        junk: fields[4] === "1",
+        reclaimable: fields[5] === "1",
+        isDirectory: fields[6] === "1",
+        isAggregate: fields[7] === "1",
+        parentNodeIndex,
+      };
+    });
+    if (metadata.length !== nodeCount) {
+      throw new Error("Visible GPU metadata count does not match the node buffer.");
+    }
+    this.sourceInstanceData = instanceData;
+    this.sourceNodeIndices = metadataBuffers.indices;
+    this.sourceNodeMetadata = metadata;
+    this.rebuildFilteredInstances();
+    this.hasFreshBuffer = true;
+  }
+
+  private renderFrame(nowMs: number): void {
+    const gl = this.gl;
+    if (
+      this.contextLost ||
+      !gl ||
+      !this.backgroundProgram ||
+      !this.nodeProgram ||
+      !this.backgroundVao ||
+      !this.nodeVao
+    ) {
+      return;
+    }
+
+    const elapsedSec = (nowMs - this.startTimeMs) * 0.001;
+    const deltaSec = Math.min((nowMs - this.lastFrameMs) * 0.001, 0.05);
+    this.lastFrameMs = nowMs;
+    const damping = 1.0 - Math.exp(-deltaSec * 12.0);
+    if (this.pointerGesture?.mode !== "orbit") {
+      if (Math.abs(this.orbitVelocityYaw) > 0.0001) {
+        this.targetCameraYaw += this.orbitVelocityYaw * deltaSec;
+      }
+      if (Math.abs(this.orbitVelocityPitch) > 0.0001) {
+        this.targetCameraPitch = Math.max(
+          (12 * Math.PI) / 180,
+          Math.min(
+            (78 * Math.PI) / 180,
+            this.targetCameraPitch + this.orbitVelocityPitch * deltaSec
+          )
+        );
+      }
+      const inertiaDamping = Math.exp(-deltaSec * 6.0);
+      this.orbitVelocityYaw *= inertiaDamping;
+      this.orbitVelocityPitch *= inertiaDamping;
+    }
+    const previousX = this.cameraX;
+    const previousY = this.cameraY;
+    const previousZoom = this.zoom;
+    const previousPitch = this.cameraPitch;
+    const previousYaw = this.cameraYaw;
+    const previousExtrusion = this.extrusion;
+    if (this.cameraTransition) {
+      const transition = this.cameraTransition;
+      const progress = Math.min(1, (nowMs - transition.startMs) / 420);
+      const eased = 1 - (1 - progress) ** 3;
+      this.cameraX = transition.fromX + (transition.toX - transition.fromX) * eased;
+      this.cameraY = transition.fromY + (transition.toY - transition.fromY) * eased;
+      this.zoom = transition.fromZoom + (transition.toZoom - transition.fromZoom) * eased;
+      if (progress >= 1) {
+        this.cameraTransition = null;
+      }
+    } else {
+      this.cameraX += (this.targetCameraX - this.cameraX) * damping;
+      this.cameraY += (this.targetCameraY - this.cameraY) * damping;
+      this.zoom += (this.targetZoom - this.zoom) * damping;
+    }
+    if (this.transitionStartMs >= 0) {
+      const progress = Math.min(1, (nowMs - this.transitionStartMs) / 450);
+      const eased = 1 - (1 - progress) ** 3;
+      this.cameraPitch =
+        this.transitionFromPitch + (this.targetCameraPitch - this.transitionFromPitch) * eased;
+      this.extrusion =
+        this.transitionFromExtrusion +
+        (this.targetExtrusion - this.transitionFromExtrusion) * eased;
+      if (progress >= 1) {
+        this.transitionStartMs = -1;
+      }
+    } else {
+      this.cameraPitch += (this.targetCameraPitch - this.cameraPitch) * damping;
+      this.extrusion += (this.targetExtrusion - this.extrusion) * damping;
+    }
+    this.cameraYaw += (this.targetCameraYaw - this.cameraYaw) * damping;
+    if (
+      Math.abs(previousX - this.cameraX) > 0.00001 ||
+      Math.abs(previousY - this.cameraY) > 0.00001 ||
+      Math.abs(previousZoom - this.zoom) > 0.00001 ||
+      Math.abs(previousPitch - this.cameraPitch) > 0.00001 ||
+      Math.abs(previousYaw - this.cameraYaw) > 0.00001 ||
+      Math.abs(previousExtrusion - this.extrusion) > 0.00001
+    ) {
+      this.cameraDirty = true;
+      this.overlayDirty = true;
+    }
+    updateViewProjection(
+      this.viewProjectionMatrix,
+      this.cameraX,
+      this.cameraY,
+      this.zoom,
+      this.pixelWidth / Math.max(1, this.pixelHeight),
+      this.cameraPitch,
+      this.cameraYaw
+    );
+    if (
+      this.cameraDirty &&
+      this.viewportTimer === null &&
+      nowMs - this.lastViewportRefreshMs >= 150
+    ) {
+      this.lastViewportRefreshMs = nowMs;
+      this.scheduleViewportRefresh();
+    }
+    const settled =
+      Math.abs(this.targetCameraX - this.cameraX) < 0.0001 &&
+      Math.abs(this.targetCameraY - this.cameraY) < 0.0001 &&
+      Math.abs(this.targetZoom - this.zoom) < 0.0001 &&
+      Math.abs(this.targetCameraPitch - this.cameraPitch) < 0.0001 &&
+      Math.abs(this.targetCameraYaw - this.cameraYaw) < 0.0001 &&
+      Math.abs(this.targetExtrusion - this.extrusion) < 0.0001;
+    if (settled && this.cameraDirty) {
+      this.cameraDirty = false;
+      this.scheduleViewportRefresh();
+    }
+
+    const dischargeAge =
+      this.dischargeStartSec < 0 || elapsedSec - this.dischargeStartSec >= 1.2
+        ? -1
+        : elapsedSec - this.dischargeStartSec;
+    const render3d =
+      this.viewMode === "3d" || this.extrusion > 0.001 || this.cameraPitch > 0.001;
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(this.backgroundProgram);
+    gl.bindVertexArray(this.backgroundVao);
+    gl.uniform2f(this.backgroundResolutionLoc, this.pixelWidth, this.pixelHeight);
+    gl.uniform2f(this.backgroundCameraLoc, this.cameraX, this.cameraY);
+    gl.uniform1f(this.backgroundAspectLoc, this.pixelWidth / this.pixelHeight);
+    gl.uniform1f(this.backgroundTimeLoc, elapsedSec);
+    gl.uniform1f(this.backgroundDischargeLoc, dischargeAge);
+    gl.uniform1f(this.backgroundZoomLoc, this.zoom);
+    gl.uniform1f(this.backgroundPitchLoc, this.cameraPitch);
+    gl.uniform1f(this.backgroundYawLoc, this.cameraYaw);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.CULL_FACE);
+    if (render3d) {
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+    }
+    gl.useProgram(this.nodeProgram);
+    gl.bindVertexArray(this.nodeVao);
+    gl.uniform2f(this.nodeResolutionLoc, this.pixelWidth, this.pixelHeight);
+    gl.uniform1f(this.nodeZoomLoc, this.zoom);
+    gl.uniform1f(this.nodePitchLoc, this.cameraPitch);
+    gl.uniform1f(this.nodeYawLoc, this.cameraYaw);
+    gl.uniform1f(this.nodeExtrusionLoc, this.extrusion);
+    gl.uniform1f(this.nodeIs3dLoc, render3d ? 1 : 0);
+    gl.uniform1f(this.nodeShadowPassLoc, render3d ? 1 : 0);
+    gl.uniform1f(this.nodeContainerRoofPassLoc, 0);
+    gl.uniformMatrix4fv(this.nodeViewProjectionLoc, false, this.viewProjectionMatrix);
+    gl.uniform1f(this.nodeTimeLoc, elapsedSec);
+    gl.uniform1f(this.nodeDischargeLoc, dischargeAge);
+    gl.uniform1f(this.nodeHighlightJunkLoc, this.highlightJunk ? 1 : 0);
+    gl.uniform1f(
+      this.nodeInsetLoc,
+      1.25 * (this.pixelWidth / Math.max(1, this.canvas.clientWidth))
+    );
+    if (this.nodesDirty && this.instanceBuffer && this.nodeHeightBuffer) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+      const data = this.instanceData;
+      if (data) {
+        const requiredBytes = data.byteLength;
+        if (requiredBytes > this.instanceCapacityBytes) {
+          while (this.instanceCapacityBytes < requiredBytes) {
+            this.instanceCapacityBytes *= 2;
+          }
+          gl.bufferData(gl.ARRAY_BUFFER, this.instanceCapacityBytes, gl.DYNAMIC_DRAW);
+        }
+        if (requiredBytes > 0) {
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+        }
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeHeightBuffer);
+      const heights = this.instanceHeights;
+      if (heights) {
+        const requiredBytes = heights.byteLength;
+        if (requiredBytes > this.nodeHeightCapacityBytes) {
+          while (this.nodeHeightCapacityBytes < requiredBytes) {
+            this.nodeHeightCapacityBytes *= 2;
+          }
+          gl.bufferData(gl.ARRAY_BUFFER, this.nodeHeightCapacityBytes, gl.DYNAMIC_DRAW);
+        }
+        if (requiredBytes > 0) {
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, heights);
+        }
+      }
+      this.nodesDirty = false;
+    }
+    if (this.instanceCount > 0 && render3d) {
+      gl.depthMask(false);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.instanceCount);
+      gl.depthMask(true);
+      gl.uniform1f(this.nodeShadowPassLoc, 0);
+    } else {
+      gl.uniform1f(this.nodeShadowPassLoc, 0);
+    }
+    if (this.instanceCount > 0) {
+      gl.uniform1f(this.nodeContainerRoofPassLoc, 0);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, BOX_GEOMETRY.length / 6, this.instanceCount);
+      gl.uniform1f(this.nodeContainerRoofPassLoc, 1);
+      gl.depthMask(false);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, BOX_GEOMETRY.length / 6, this.instanceCount);
+      gl.depthMask(true);
+      gl.uniform1f(this.nodeContainerRoofPassLoc, 0);
+    }
+    gl.bindVertexArray(null);
+    if (this.overlayDirty) {
+      this.drawNodeLabels();
+      this.overlayDirty = false;
+    }
+    if (this.loadMessage !== null && this.hasFreshBuffer) {
+      this.loadMessage = null;
+      this.hasFreshBuffer = false;
+      this.onLoadStateChange(null);
+    }
+    if (
+      this.pendingDischargeBuffer &&
+      this.dischargeStartSec >= 0 &&
+      elapsedSec - this.dischargeStartSec >= 0.55
+    ) {
+      const pending = this.pendingDischargeBuffer;
+      this.pendingDischargeBuffer = null;
+      this.applyGpuNodeBuffer(wrapGpuNodeBuffer(pending.buffer), pending.metadata);
+    }
+  }
+
+  private drawNodeLabels(): void {
+    const context = this.labelContext;
+    context.clearRect(0, 0, this.pixelWidth, this.pixelHeight);
+    const dischargeAge =
+      this.dischargeStartSec < 0
+        ? -1
+        : (performance.now() - this.startTimeMs) * 0.001 - this.dischargeStartSec;
+    if (dischargeAge >= 0 && dischargeAge < 0.6) {
+      return;
+    }
+    const data = this.instanceData;
+    if (!data || this.pixelWidth === 0 || this.pixelHeight === 0) {
+      return;
+    }
+    const dpr = this.pixelWidth / Math.max(1, this.canvas.clientWidth);
+    const markingStart = projectPoint(
+      this.viewProjectionMatrix,
+      0.32,
+      0.122,
+      0,
+      this.pixelWidth,
+      this.pixelHeight
+    );
+    const markingEnd = projectPoint(
+      this.viewProjectionMatrix,
+      0.68,
+      0.122,
+      0,
+      this.pixelWidth,
+      this.pixelHeight
+    );
+    const markingLength = Math.hypot(
+      markingEnd.x - markingStart.x,
+      markingEnd.y - markingStart.y
+    );
+    if (markingLength > 120 * dpr) {
+      const axisX = {
+        x: (markingEnd.x - markingStart.x) / markingLength,
+        y: (markingEnd.y - markingStart.y) / markingLength,
+      };
+      context.save();
+      context.setTransform(axisX.x, axisX.y, -axisX.y, axisX.x, markingStart.x, markingStart.y);
+      context.font = `500 ${8 * dpr}px "Cascadia Code", monospace`;
+      context.fillStyle = "rgba(151, 181, 202, 0.68)";
+      context.textBaseline = "top";
+      context.fillText("CORECLEAN / NTFS MFT / GPU IPC 32B", 0, 0, markingLength);
+      context.restore();
+    }
+
+    const candidates: Array<{
+      index: number;
+      depth: number;
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+      corners: Array<{ x: number; y: number; depth: number }>;
+    }> = [];
+    for (let offset = 0; offset < data.length; offset += GPU_NODE_FLOATS) {
+      const index = offset / GPU_NODE_FLOATS;
+      const metadata = this.instanceNodeMetadata[index];
+      if (!metadata) {
+        continue;
+      }
+      const x = data[offset];
+      const y = data[offset + 1];
+      const sourceWidth = data[offset + 2];
+      const sourceHeight = data[offset + 3];
+      const inset = Math.min(
+        (1.25 * dpr) / Math.max(this.pixelHeight * this.zoom, 1),
+        Math.min(sourceWidth, sourceHeight) * 0.18
+      );
+      const right = x + sourceWidth - inset;
+      const bottom = y + sourceHeight - inset;
+      const depth = data[offset + 4];
+      const roofZ =
+        (hierarchyBase(depth) + extrusionHeight(metadata.sizeBytes)) * this.extrusion;
+      const corners = [
+        projectPoint(this.viewProjectionMatrix, x, y, roofZ, this.pixelWidth, this.pixelHeight),
+        projectPoint(this.viewProjectionMatrix, right, y, roofZ, this.pixelWidth, this.pixelHeight),
+        projectPoint(this.viewProjectionMatrix, right, bottom, roofZ, this.pixelWidth, this.pixelHeight),
+        projectPoint(this.viewProjectionMatrix, x, bottom, roofZ, this.pixelWidth, this.pixelHeight),
+      ];
+      const width = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y);
+      const height = Math.hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y);
+      if (width < 96 * dpr || height < 36 * dpr) {
+        continue;
+      }
+      const screenLeft = Math.min(...corners.map((corner) => corner.x));
+      const screenTop = Math.min(...corners.map((corner) => corner.y));
+      const rightEdge = Math.max(...corners.map((corner) => corner.x));
+      const bottomEdge = Math.max(...corners.map((corner) => corner.y));
+      if (
+        rightEdge <= 0 ||
+        bottomEdge <= 0 ||
+        screenLeft >= this.pixelWidth ||
+        screenTop >= this.pixelHeight
+      ) {
+        continue;
+      }
+      candidates.push({
+        index,
+        depth: corners.reduce((sum, corner) => sum + corner.depth, 0) / corners.length,
+        left: screenLeft,
+        top: screenTop,
+        width,
+        height,
+        corners,
+      });
+    }
+    candidates.sort((left, right) => left.depth - right.depth);
+
+    const occupied: Array<{ left: number; top: number; right: number; bottom: number }> = [];
+    context.textBaseline = "top";
+    for (const candidate of candidates) {
+      const x = candidate.left + 8 * dpr;
+      const labelTop = candidate.top + 6 * dpr;
+      const maxWidth = candidate.width - 16 * dpr;
+      const bounds = { left: x, top: labelTop, right: x + maxWidth, bottom: labelTop + 30 * dpr };
+      if (
+        occupied.some(
+          (other) =>
+            bounds.left < other.right &&
+            bounds.right > other.left &&
+            bounds.top < other.bottom &&
+            bounds.bottom > other.top
+        )
+      ) {
+        continue;
+      }
+      const metadata = this.instanceNodeMetadata[candidate.index];
+      if (!metadata) {
+        continue;
+      }
+      const first = candidate.corners[0];
+      const alongX = {
+        x: (candidate.corners[1].x - first.x) / candidate.width,
+        y: (candidate.corners[1].y - first.y) / candidate.width,
+      };
+      const alongY = {
+        x: (candidate.corners[3].x - first.x) / candidate.height,
+        y: (candidate.corners[3].y - first.y) / candidate.height,
+      };
+      context.save();
+      context.globalAlpha = isWithinFocus(metadata.path, this.focusPath) ? 1 : 0.24;
+      context.beginPath();
+      context.moveTo(first.x, first.y);
+      for (let corner = 1; corner < candidate.corners.length; corner += 1) {
+        context.lineTo(candidate.corners[corner].x, candidate.corners[corner].y);
+      }
+      context.closePath();
+      context.clip();
+      context.setTransform(alongX.x, alongX.y, alongY.x, alongY.y, first.x, first.y);
+      context.font = `600 ${11 * dpr}px "Segoe UI", sans-serif`;
+      context.fillStyle = "rgba(241, 248, 255, 0.96)";
+      context.shadowColor = "rgba(0, 0, 0, 0.82)";
+      context.shadowBlur = 3 * dpr;
+      let shortenedName = metadata.name;
+      while (shortenedName.length > 1 && context.measureText(shortenedName).width > maxWidth) {
+        shortenedName = `${shortenedName.slice(0, -2)}…`;
+      }
+      context.fillText(shortenedName, 8 * dpr, 6 * dpr, maxWidth);
+      context.font = `500 ${10 * dpr}px "Cascadia Code", monospace`;
+      context.fillStyle = "rgba(207, 226, 242, 0.92)";
+      context.fillText(formatLabelBytes(metadata.sizeBytes), 8 * dpr, 21 * dpr, maxWidth);
+      context.restore();
+      occupied.push(bounds);
+    }
+  }
+}

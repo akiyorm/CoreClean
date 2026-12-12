@@ -1,0 +1,39 @@
+[package]
+name = "coreclean"
+version = "1.0.0"
+description = "CoreClean NTFS MFT Analyzer and Deterministic System Cleaner"
+authors = ["CoreClean"]
+edition = "2021"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+name = "coreclean_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "coreclean"
+path = "src/main.rs"
+test = false
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+embed-resource = "3.0"
+
+[dependencies]
+tauri = { version = "2.13.0", features = [] }
+windows = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp"
+] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.0"
