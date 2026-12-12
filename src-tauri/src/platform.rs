@@ -117,8 +117,12 @@ const FSCTL_QUERY_USN_JOURNAL_CODE: u32 = 0x0009_00F4;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STARTUP_FLAGS_USE_POSITION_AND_SHOW: u32 = 0x0000_0005;
 
-pub fn open_in_explorer(path: &str, is_directory: bool) -> Result<(), String> {
-    let command_line = explorer_command_line(path, is_directory)?;
+/// Opens Windows Explorer at the parent folder with the target item selected.
+///
+/// Files and folders both use the exact `Open file location` behavior; the target is
+/// never executed or launched, and any `\\?\` prefix is stripped first.
+pub fn open_in_explorer(path: &str) -> Result<(), String> {
+    let command_line = explorer_command_line(path)?;
     let application: Vec<u16> = "explorer.exe".encode_utf16().chain([0]).collect();
     let mut command_line: Vec<u16> = command_line.encode_utf16().chain([0]).collect();
     let startup = STARTUPINFOW {
@@ -152,7 +156,7 @@ pub fn open_in_explorer(path: &str, is_directory: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn explorer_command_line(path: &str, is_directory: bool) -> Result<String, String> {
+fn explorer_command_line(path: &str) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('"') {
         return Err(String::from("The selected Explorer path is invalid."));
@@ -169,11 +173,24 @@ fn explorer_command_line(path: &str, is_directory: bool) -> Result<String, Strin
     } else {
         trimmed.to_string()
     };
-    if is_directory {
-        Ok(format!("\"{normalized}\""))
-    } else {
-        Ok(format!("/select,\"{normalized}\""))
+    Ok(format!("/select,\"{normalized}\""))
+}
+
+/// Returns the `(total_bytes, free_bytes)` capacity of one mounted volume root.
+pub fn volume_capacity(volume_root: &str) -> Result<(u64, u64), String> {
+    let wide_volume: Vec<u16> = volume_root.encode_utf16().chain([0]).collect();
+    let mut free_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR::from_raw(wide_volume.as_ptr()),
+            None,
+            Some(&mut total_bytes),
+            Some(&mut free_bytes),
+        )
     }
+    .map_err(|error| format!("Failed to read the capacity of '{volume_root}': {error}"))?;
+    Ok((total_bytes, free_bytes.min(total_bytes)))
 }
 
 fn monitor_volume(volume: String, stop: Receiver<()>, snapshot: Arc<Mutex<DiskTelemetry>>) {
@@ -445,22 +462,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explorer_opens_files_by_selection_and_directories_by_path() {
+    fn explorer_selects_files_and_directories_in_their_parent_folder() {
         assert_eq!(
-            explorer_command_line(r"\\?\C:\Program Files\app.exe", false)
-                .expect("file path is valid"),
+            explorer_command_line(r"\\?\C:\Program Files\app.exe").expect("file path is valid"),
             r#"/select,"C:\Program Files\app.exe""#
         );
         assert_eq!(
-            explorer_command_line(r"\\?\C:\Users\Emre", true).expect("directory path is valid"),
-            r#""C:\Users\Emre""#
+            explorer_command_line(r"\\?\C:\Users\Emre").expect("directory path is valid"),
+            r#"/select,"C:\Users\Emre""#
         );
         assert_eq!(
-            explorer_command_line(r"\\?\UNC\server\share\file.txt", false)
+            explorer_command_line(r"\\?\UNC\server\share\file.txt")
                 .expect("UNC file path is valid"),
             r#"/select,"\\server\share\file.txt""#
         );
-        assert!(explorer_command_line(r#"C:\bad"name.txt"#, false).is_err());
+        assert_eq!(
+            explorer_command_line(r"C:\Users\Emre\AppData").expect("plain path is valid"),
+            r#"/select,"C:\Users\Emre\AppData""#
+        );
+        assert!(explorer_command_line(r#"C:\bad"name.txt"#).is_err());
+        assert!(explorer_command_line("   ").is_err());
+    }
+
+    #[test]
+    fn volume_capacity_reports_a_consistent_system_volume() {
+        let (total, free) = volume_capacity(r"C:\").expect("system volume capacity");
+        assert!(total > 0, "the system volume must report a capacity");
+        assert!(free <= total);
     }
 
     #[test]

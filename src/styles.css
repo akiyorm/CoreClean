@@ -806,26 +806,6 @@ body {
   box-shadow: 0 0 7px currentColor;
 }
 
-.legend-system {
-  color: #3d73b8;
-  background: #3d73b8;
-}
-
-.legend-apps {
-  color: #7a61b8;
-  background: #7a61b8;
-}
-
-.legend-user {
-  color: #3385a3;
-  background: #3385a3;
-}
-
-.legend-media {
-  color: #b86b33;
-  background: #b86b33;
-}
-
 .highlight-toggle {
   min-height: 26px;
   padding: 0 8px;
@@ -1735,4 +1715,131 @@ body {
   .search-summary {
     display: none;
   }
+}
+
+/* Volume Health panel */
+.volume-health {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 8px;
+  background: rgba(15, 23, 36, 0.55);
+}
+
+.volume-health summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font: 600 10px var(--font-mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.health-metrics {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.health-metrics .metric-label {
+  font-size: 9px;
+}
+
+.health-metrics .metric-value {
+  font-size: 11px;
+}
+
+.health-detail {
+  display: block;
+  margin-top: 5px;
+  color: var(--text-muted);
+  font: 500 9.5px var(--font-mono);
+  line-height: 1.45;
+}
+
+/* Category rail boxes: the legacy rail styling, with only the palette swapped.
+   The map, legend and hover callout keep the canonical GPU_CATEGORY_COLORS. */
+.side-rail .category-filters {
+  flex-wrap: nowrap;
+  gap: 4px;
+  border-radius: 10px;
+}
+
+.side-rail .filter-toggle {
+  --category-fill: rgba(59, 130, 246, 0.16);
+  --category-border: rgba(59, 130, 246, 0.55);
+  --category-text: rgba(207, 224, 247, 0.78);
+  display: block;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--category-border);
+  border-radius: 7px;
+  background: var(--category-fill);
+  color: var(--category-text);
+  font-size: 11px;
+  box-shadow: none;
+  text-align: left;
+}
+
+.side-rail .filter-toggle:hover {
+  border-color: var(--category-border);
+  background: var(--category-fill);
+  box-shadow: none;
+  filter: brightness(1.08);
+}
+
+.side-rail .filter-toggle[aria-pressed="false"] {
+  border-color: rgba(148, 163, 184, 0.14);
+  background: rgba(23, 30, 43, 0.42);
+  color: var(--text-muted);
+  filter: none;
+}
+
+/* Rail fills are the canonical hue itself at low alpha, so a recolor can never drift
+   the tint away from the die (Media used to sit on a separate brown that read red). */
+.side-rail .filter-toggle[data-category="0"] {
+  --category-fill: rgba(59, 130, 246, 0.16);
+  --category-border: rgba(59, 130, 246, 0.55);
+  --category-text: rgba(207, 224, 247, 0.78);
+}
+
+.side-rail .filter-toggle[data-category="1"] {
+  --category-fill: rgba(6, 182, 212, 0.16);
+  --category-border: rgba(6, 182, 212, 0.55);
+  --category-text: rgba(201, 233, 242, 0.78);
+}
+
+.side-rail .filter-toggle[data-category="2"] {
+  --category-fill: rgba(136, 85, 247, 0.16);
+  --category-border: rgba(136, 85, 247, 0.55);
+  --category-text: rgba(222, 217, 250, 0.78);
+}
+
+.side-rail .filter-toggle[data-category="3"] {
+  --category-fill: rgba(245, 158, 11, 0.16);
+  --category-border: rgba(245, 158, 11, 0.55);
+  --category-text: rgba(242, 228, 210, 0.78);
+}
+
+/* Legend swatches: same muted treatment as the die blocks, one notch brighter.
+   Derived from GPU_CATEGORY_COLORS at gain 0.92 / saturation 0.62. */
+.legend-system {
+  color: #4d75b7;
+  background: #4d75b7;
+}
+
+.legend-apps {
+  color: #379bac;
+  background: #379bac;
+}
+
+.legend-user {
+  color: #7356b2;
+  background: #7356b2;
+}
+
+.legend-media {
+  color: #c69440;
+  background: #c69440;
 }

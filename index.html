@@ -23,7 +23,7 @@
           <div class="titlebar-brand" data-tauri-drag-region>
             <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
             <span class="brand-title" data-tauri-drag-region>CoreClean</span>
-            <span class="version-badge" data-tauri-drag-region>core1.0_.v3.26dc3-0413</span>
+            <span class="version-badge" data-tauri-drag-region>core1.0_.v4.26dc3-2306</span>
           </div>
 
           <div class="titlebar-scan-controls">
@@ -62,9 +62,9 @@
               id="index-search-input"
               class="search-input"
               type="search"
-              placeholder="Search index"
-              aria-label="Search indexed file and folder names or paths"
-              title="Search the indexed MFT arenas by name or path. Enter focuses the selected result on the die."
+              placeholder="Search index (size:&gt;1GB type:mp4)"
+              aria-label="Search indexed file and folder names or paths, with size:, type:, category:, and path: filters"
+              title="Search the indexed MFT arenas. Filters: size:>1GB, type:mp4, category:media, path:Users. Enter focuses the selected result on the die."
               autocomplete="off"
               spellcheck="false"
             />
@@ -103,8 +103,8 @@
             <span class="rail-label">Categories</span>
             <div class="category-filters" role="group" aria-label="Category filters">
               <button type="button" class="filter-toggle" data-category="0" aria-pressed="true">System</button>
-              <button type="button" class="filter-toggle" data-category="1" aria-pressed="true">Apps</button>
-              <button type="button" class="filter-toggle" data-category="2" aria-pressed="true">User</button>
+              <button type="button" class="filter-toggle" data-category="1" aria-pressed="true">Applications</button>
+              <button type="button" class="filter-toggle" data-category="2" aria-pressed="true">User Data</button>
               <button type="button" class="filter-toggle" data-category="3" aria-pressed="true">Media</button>
             </div>
           </div>
@@ -160,6 +160,11 @@
                 <span id="disk-capacity-fill"></span>
               </div>
             </div>
+            <details id="volume-health-panel" class="volume-health">
+              <summary>Volume Health</summary>
+              <div id="volume-health-metrics" class="health-metrics"></div>
+              <span id="volume-health-detail" class="health-detail"></span>
+            </details>
             <div class="hud-status-wrap" aria-live="polite">
               <span id="status-dot" class="status-dot status-ready" aria-hidden="true"></span>
               <span id="hud-status" class="hud-status-text">Ready — Standby</span>

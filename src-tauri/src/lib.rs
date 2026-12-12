@@ -1,7 +1,9 @@
+pub mod cache;
 pub mod cleaner;
 pub mod cli;
 pub mod duplicates;
 pub mod gpu_layout;
+pub mod health;
 pub mod identity;
 pub mod incremental;
 pub mod ipc_contract;
@@ -9,6 +11,7 @@ pub mod ipc_types;
 pub mod mft;
 pub mod platform;
 pub mod rule_overrides;
+pub mod saved_search;
 pub mod search;
 pub mod snapshot;
 
@@ -27,7 +30,8 @@ mod app_runtime {
     use crate::ipc_contract::{validate_visible_metadata, LayoutRevision, VisibleGpuNodeMetadata};
     use crate::ipc_types::{gpu_nodes_as_bytes, GpuNode};
     use crate::{
-        cleaner, duplicates, incremental, mft, platform, rule_overrides, search, snapshot,
+        cache, cleaner, duplicates, health, incremental, mft, platform, rule_overrides,
+        saved_search, search, snapshot,
     };
     use tauri::Manager;
 
@@ -75,6 +79,8 @@ mod app_runtime {
         pub scan_snapshot: Mutex<Option<snapshot::ScanSnapshot>>,
         /// Latest comparison between the baseline snapshot and the live index.
         pub scan_diff: Mutex<Option<Arc<snapshot::DiffState>>>,
+        /// Unix timestamp when the active index was produced (full scan or cached load).
+        pub last_scan_unix: Mutex<i64>,
     }
 
     pub struct GpuLayout {
@@ -180,6 +186,9 @@ mod app_runtime {
         let (index, (gpu_nodes, node_indices, aggregate_sizes)) =
             tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
                 let index = mft::scan_ntfs_volume(&volume)?;
+                if let Err(error) = cache::save_scan_cache(&index) {
+                    eprintln!("Failed to persist the completed NTFS scan cache: {error}");
+                }
                 let (gpu_nodes, node_indices, aggregate_sizes) = build_gpu_layout_indexed(&index);
                 Ok((
                     index,
@@ -231,6 +240,11 @@ mod app_runtime {
         if let Some(baseline) = next_baseline {
             *snapshot_guard = Some(baseline);
         }
+        *state
+            .last_scan_unix
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan timestamp state lock."))? =
+            health::unix_now();
         *state
             .scan_diff
             .lock()
@@ -341,7 +355,7 @@ mod app_runtime {
         node_index: usize,
         state: tauri::State<'_, AppState>,
     ) -> Result<(), String> {
-        let (path, is_directory) = {
+        let path = {
             let index = state
                 .volume_index
                 .lock()
@@ -349,19 +363,21 @@ mod app_runtime {
             let Some(index) = index.as_ref() else {
                 return Err(String::from("No NTFS volume is currently indexed."));
             };
-            let Some(node) = index.nodes.get(node_index).filter(|node| node.is_in_use()) else {
+            if !index
+                .nodes
+                .get(node_index)
+                .is_some_and(|node| node.is_in_use())
+            {
                 return Err(String::from(
                     "The selected map item is no longer available.",
                 ));
-            };
-            (index.build_full_path(node_index), node.is_dir())
+            }
+            index.build_full_path(node_index)
         };
 
-        tauri::async_runtime::spawn_blocking(move || {
-            platform::open_in_explorer(&path, is_directory)
-        })
-        .await
-        .map_err(|err| format!("Explorer launch worker thread panicked: {err}"))?
+        tauri::async_runtime::spawn_blocking(move || platform::open_in_explorer(&path))
+            .await
+            .map_err(|err| format!("Explorer launch worker thread panicked: {err}"))?
     }
 
     #[tauri::command]
@@ -674,7 +690,14 @@ mod app_runtime {
                             let replayed_records = changes.len();
                             let stats = incremental::apply_changes(index, &changes);
                             index.journal_next_usn = next_usn;
-                            if stats.created + stats.deleted + stats.renamed + stats.resized > 0 {
+                            let applied_changes =
+                                stats.created + stats.deleted + stats.renamed + stats.resized;
+                            if applied_changes > 0 {
+                                if let Err(error) = cache::save_scan_cache(index) {
+                                    eprintln!(
+                                        "Failed to persist the incremental scan cache: {error}"
+                                    );
+                                }
                                 layout = Some(build_gpu_layout_indexed_from(index, active_root_id));
                             }
                             Ok(IncrementalSyncReport {
@@ -929,6 +952,13 @@ mod app_runtime {
         let (returned_index, result, gpu_layout) =
             tauri::async_runtime::spawn_blocking(move || {
                 let res = cleaner::run_cleaner(owned_index.as_mut(), &options);
+                if options.execute {
+                    if let Some(index) = owned_index.as_ref() {
+                        if let Err(error) = cache::save_scan_cache(index) {
+                            eprintln!("Failed to persist the post-clean scan cache: {error}");
+                        }
+                    }
+                }
                 let layout = owned_index
                     .as_ref()
                     .map(|index| build_gpu_layout_indexed_from(index, active_root_id));
@@ -961,6 +991,166 @@ mod app_runtime {
         result
     }
 
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CachedIndexReport {
+        volume: String,
+        total_files: u64,
+        total_dirs: u64,
+        total_bytes: u64,
+        elapsed_ms: u64,
+        saved_unix: i64,
+        journal_id: u64,
+        journal_next_usn: i64,
+        node_count: usize,
+    }
+
+    /// Loads a validated on-disk index cache so the die renders before any MFT scan.
+    #[tauri::command]
+    async fn load_cached_index(
+        volume: String,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<Option<CachedIndexReport>, String> {
+        type LoadedIndex = (mft::VolumeIndex, (Vec<GpuNode>, Vec<usize>, Vec<u64>), i64);
+        let loaded =
+            tauri::async_runtime::spawn_blocking(move || -> Result<Option<LoadedIndex>, String> {
+                let Some(cached) = cache::load_scan_cache(&volume)? else {
+                    return Ok(None);
+                };
+                let layout = build_gpu_layout_indexed(&cached.index);
+                Ok(Some((cached.index, layout, cached.saved_unix)))
+            })
+            .await
+            .map_err(|err| format!("Cached index worker thread panicked: {err}"))??;
+
+        let Some((index, (gpu_nodes, node_indices, aggregate_sizes), saved_unix)) = loaded else {
+            return Ok(None);
+        };
+        let report = CachedIndexReport {
+            volume: index.volume_root.clone(),
+            total_files: index.total_files,
+            total_dirs: index.total_dirs,
+            total_bytes: index.total_bytes,
+            elapsed_ms: index.elapsed_ms,
+            saved_unix,
+            journal_id: index.journal_id,
+            journal_next_usn: index.journal_next_usn,
+            node_count: index.nodes.len(),
+        };
+
+        let mut volume_index = state
+            .volume_index
+            .lock()
+            .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+        let mut gpu_layout = state
+            .gpu_layout
+            .lock()
+            .map_err(|_| String::from("Failed to acquire GPU layout state lock."))?;
+        let revision = gpu_layout.revision.next();
+        *volume_index = Some(index);
+        *gpu_layout = GpuLayout {
+            nodes: Arc::<[GpuNode]>::from(gpu_nodes),
+            node_indices: Arc::<[usize]>::from(node_indices),
+            aggregate_sizes: Arc::<[u64]>::from(aggregate_sizes),
+            active_root_id: mft::NTFS_ROOT_FRN as usize,
+            revision,
+        };
+        drop(gpu_layout);
+        drop(volume_index);
+        *state
+            .last_scan_unix
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan timestamp state lock."))? =
+            if saved_unix > 0 {
+                saved_unix
+            } else {
+                health::unix_now()
+            };
+        *state
+            .scan_diff
+            .lock()
+            .map_err(|_| String::from("Failed to acquire scan diff state lock."))? = None;
+        Ok(Some(report))
+    }
+
+    #[tauri::command]
+    async fn list_saved_searches() -> Result<Vec<saved_search::SavedSearch>, String> {
+        tauri::async_runtime::spawn_blocking(saved_search::list_saved_searches)
+            .await
+            .map_err(|err| format!("Saved search worker thread panicked: {err}"))?
+    }
+
+    #[tauri::command]
+    async fn save_search(
+        label: String,
+        query: String,
+    ) -> Result<saved_search::SavedSearch, String> {
+        tauri::async_runtime::spawn_blocking(move || saved_search::save_search(&label, &query))
+            .await
+            .map_err(|err| format!("Saved search worker thread panicked: {err}"))?
+    }
+
+    #[tauri::command]
+    async fn delete_saved_search(id: i64) -> Result<usize, String> {
+        tauri::async_runtime::spawn_blocking(move || saved_search::delete_saved_search(id))
+            .await
+            .map_err(|err| format!("Saved search worker thread panicked: {err}"))?
+    }
+
+    /// Reads live capacity, USN journal health, and the SQLite-backed fill projection.
+    #[tauri::command]
+    async fn get_volume_health(
+        volume: String,
+        state: tauri::State<'_, AppState>,
+    ) -> Result<health::VolumeHealth, String> {
+        let index_input = {
+            let index_guard = state
+                .volume_index
+                .lock()
+                .map_err(|_| String::from("Failed to acquire volume index state lock."))?;
+            match index_guard
+                .as_ref()
+                .filter(|index| index.volume_root.eq_ignore_ascii_case(&volume))
+            {
+                Some(index) => {
+                    let last_scan_unix = *state.last_scan_unix.lock().map_err(|_| {
+                        String::from("Failed to acquire scan timestamp state lock.")
+                    })?;
+                    Some(health::IndexHealthInput {
+                        indexed_bytes: index.total_bytes,
+                        total_files: index.total_files,
+                        total_dirs: index.total_dirs,
+                        scan_elapsed_ms: index.elapsed_ms,
+                        journal_id: index.journal_id,
+                        journal_next_usn: index.journal_next_usn,
+                        last_scan_unix,
+                    })
+                }
+                None => None,
+            }
+        };
+
+        tauri::async_runtime::spawn_blocking(move || -> Result<health::VolumeHealth, String> {
+            let (total_bytes, free_bytes) = platform::volume_capacity(&volume)?;
+            let journal = incremental::query_journal(&volume).ok();
+            if let Err(error) = health::record_usage_sample(&volume, total_bytes, free_bytes) {
+                eprintln!("Failed to record the volume usage sample: {error}");
+            }
+            let samples = health::load_usage_samples(&volume).unwrap_or_default();
+            Ok(health::build_volume_health(
+                &volume,
+                total_bytes,
+                free_bytes,
+                index_input.as_ref(),
+                journal.as_ref(),
+                &samples,
+                health::unix_now(),
+            ))
+        })
+        .await
+        .map_err(|err| format!("Volume health worker thread panicked: {err}"))?
+    }
+
     pub fn launch() {
         tauri::Builder::default()
             .manage(AppState {
@@ -975,6 +1165,7 @@ mod app_runtime {
                 }),
                 scan_snapshot: Mutex::new(None),
                 scan_diff: Mutex::new(None),
+                last_scan_unix: Mutex::new(0),
             })
             .invoke_handler(tauri::generate_handler![
                 get_ntfs_volumes,
@@ -1001,7 +1192,12 @@ mod app_runtime {
                 get_cleaner_rules,
                 save_cleaner_rule_override,
                 reset_cleaner_rule_override,
-                get_layout_status
+                get_layout_status,
+                load_cached_index,
+                list_saved_searches,
+                save_search,
+                delete_saved_search,
+                get_volume_health
             ])
             .setup(|app| {
                 if let Some(window) = app.get_webview_window("main") {

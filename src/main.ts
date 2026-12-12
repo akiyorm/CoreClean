@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
 import { GpuNodeRect, SiliconGridRenderer } from "./renderer/silicon_grid";
-import { GPU_DIFF_KIND_NAMES } from "./types/ipc";
+import { GPU_DIFF_KIND_NAMES, categoryColorForName } from "./types/ipc";
 
 interface DirectoryStat {
   path: string;
@@ -113,6 +113,7 @@ interface SearchHit {
 
 interface SearchReport {
   query: string;
+  filters: string[];
   totalMatches: number;
   returned: number;
   truncated: boolean;
@@ -125,6 +126,36 @@ interface SearchFocusResult {
   path: string;
   layoutRootId: number;
   layoutRevision: number;
+}
+
+interface VolumeHealth {
+  volume: string;
+  totalBytes: number;
+  usedBytes: number;
+  freeBytes: number;
+  indexedBytes: number;
+  overheadBytes: number;
+  mftStatus: string;
+  journalStatus: string;
+  journalHealth: string;
+  indexAgeSeconds: number;
+  lastScanUnix: number;
+  fillRateBytesPerDay: number;
+  fillProjection: string;
+  fillProjectionStatus: string;
+  snapshotBasis: number;
+}
+
+interface CachedIndexReport {
+  volume: string;
+  totalFiles: number;
+  totalDirs: number;
+  totalBytes: number;
+  elapsedMs: number;
+  savedUnix: number;
+  journalId: number;
+  journalNextUsn: number;
+  nodeCount: number;
 }
 
 interface IncrementalSyncReport {
@@ -354,6 +385,9 @@ class HudController {
   private readonly resetRulesBtnEl: HTMLButtonElement;
   private readonly rulesPanelEl: HTMLDetailsElement;
   private readonly layoutStatusEl: HTMLElement;
+  private readonly volumeHealthPanelEl: HTMLDetailsElement;
+  private readonly volumeHealthMetricsEl: HTMLElement;
+  private readonly volumeHealthDetailEl: HTMLElement;
 
   private searchFocusHandler: ((nodeIndex: number) => Promise<void>) | null = null;
   private searchDebounceId: number | null = null;
@@ -464,6 +498,9 @@ class HudController {
     const resetRulesBtnEl = document.getElementById("btn-reset-rules");
     const rulesPanelEl = document.getElementById("cleaner-rules-panel");
     const layoutStatusEl = document.getElementById("layout-status");
+    const volumeHealthPanelEl = document.getElementById("volume-health-panel");
+    const volumeHealthMetricsEl = document.getElementById("volume-health-metrics");
+    const volumeHealthDetailEl = document.getElementById("volume-health-detail");
     const auditToggleBtn = document.getElementById("btn-audit-toggle");
     const minimizeWindowBtn = document.getElementById("btn-window-minimize");
     const maximizeWindowBtn = document.getElementById("btn-window-maximize");
@@ -542,7 +579,10 @@ class HudController {
       !(refreshRulesBtnEl instanceof HTMLButtonElement) ||
       !(resetRulesBtnEl instanceof HTMLButtonElement) ||
       !(rulesPanelEl instanceof HTMLDetailsElement) ||
-      !layoutStatusEl
+      !layoutStatusEl ||
+      !(volumeHealthPanelEl instanceof HTMLDetailsElement) ||
+      !volumeHealthMetricsEl ||
+      !volumeHealthDetailEl
     ) {
       throw new Error("Required HUD or Cleaner Drawer elements were not found in DOM.");
     }
@@ -616,6 +656,9 @@ class HudController {
     this.resetRulesBtnEl = resetRulesBtnEl;
     this.rulesPanelEl = rulesPanelEl;
     this.layoutStatusEl = layoutStatusEl;
+    this.volumeHealthPanelEl = volumeHealthPanelEl;
+    this.volumeHealthMetricsEl = volumeHealthMetricsEl;
+    this.volumeHealthDetailEl = volumeHealthDetailEl;
     this.contextMenuButtons = Array.from(
       this.contextMenuEl.querySelectorAll<HTMLButtonElement>("[data-context-action]")
     );
@@ -662,6 +705,11 @@ class HudController {
     this.searchInputEl.addEventListener("focus", () => {
       if (this.searchHits.length > 0) {
         this.searchResultsEl.hidden = false;
+      }
+    });
+    this.volumeHealthPanelEl.addEventListener("toggle", () => {
+      if (this.volumeHealthPanelEl.open) {
+        void this.refreshVolumeHealth();
       }
     });
     this.refreshDiffBtnEl.addEventListener("click", () => {
@@ -734,6 +782,7 @@ class HudController {
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         this.closeContextMenu();
+        this.dismissSelectedNode();
       }
     });
     window.addEventListener("resize", () => this.closeContextMenu());
@@ -842,8 +891,8 @@ class HudController {
     });
 
     for (const button of this.categoryButtons) {
+      const category = Number(button.dataset.category);
       button.addEventListener("click", () => {
-        const category = Number(button.dataset.category);
         const visible = button.getAttribute("aria-pressed") !== "true";
         button.setAttribute("aria-pressed", String(visible));
         this.categoryVisibilityHandler?.(category, visible);
@@ -1049,6 +1098,9 @@ class HudController {
     if (this.hoverCalloutKey !== key) {
       this.hoverCalloutNameEl.textContent = node.name || node.path;
       this.hoverCalloutCategoryEl.textContent = node.category;
+      const categoryColor = categoryColorForName(node.category);
+      this.hoverCalloutCategoryEl.style.color = categoryColor;
+      this.hoverCalloutCategoryEl.style.borderColor = `${categoryColor}55`;
       const diffText = diffLabel(node.diffKind, node.deltaBytes);
       this.hoverCalloutSizeEl.textContent = diffText
         ? `${formatBytesHuman(node.sizeBytes)} · ${diffText}`
@@ -1269,11 +1321,67 @@ class HudController {
     this.diskIoPulseEl.classList.toggle("is-active", telemetry.io_active);
   }
 
+  /** Currently selected NTFS volume root. */
+  public currentVolume(): string {
+    return this.volumeSelectEl.value || "C:\\";
+  }
+
+  /** Reads capacity, USN journal health, and the fill projection from the backend. */
+  public async refreshVolumeHealth(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    try {
+      const health = await invoke<VolumeHealth>("get_volume_health", {
+        volume: this.currentVolume(),
+      });
+      this.renderVolumeHealth(health);
+    } catch (error) {
+      this.volumeHealthDetailEl.textContent = `Volume health unavailable: ${String(error)}`;
+    }
+  }
+
+  private renderVolumeHealth(health: VolumeHealth): void {
+    const ageText =
+      health.indexAgeSeconds >= 0
+        ? `${(health.indexAgeSeconds / 3600).toFixed(1)} h`
+        : "Not indexed";
+    this.renderMetricCells(this.volumeHealthMetricsEl, [
+      [
+        "Capacity",
+        `${formatBytesHuman(health.usedBytes)} used / ${formatBytesHuman(health.totalBytes)}`,
+      ],
+      ["Free", formatBytesHuman(health.freeBytes)],
+      ["System / Unindexed Overhead", formatBytesHuman(health.overheadBytes)],
+      ["Indexed Bytes", formatBytesHuman(health.indexedBytes)],
+      ["Index Age", ageText],
+      ["Fill Projection", health.fillProjectionStatus],
+      ["Snapshots", String(health.snapshotBasis)],
+    ]);
+    const lastScan =
+      health.lastScanUnix > 0
+        ? new Date(health.lastScanUnix * 1000).toLocaleString("en-US")
+        : "never";
+    this.volumeHealthDetailEl.textContent = [
+      health.mftStatus,
+      health.journalStatus,
+      health.fillProjection,
+      `Last scan: ${lastScan}.`,
+    ].join(" ");
+  }
+
   public setScanBaselineReady(ready: boolean): void {
     this.scanBaselineReady = ready;
     this.fullRescanRequired = false;
     if (!ready) {
       this.dismissMapToast();
+    }
+  }
+
+  /** Closes the bottom-right Selected Node inspector card. */
+  public dismissSelectedNode(): void {
+    if (!this.selectedNodeCardEl.hidden) {
+      this.inspectNode(null);
     }
   }
 
@@ -1468,6 +1576,7 @@ class HudController {
       this.mapUpdateHandler?.(false);
       this.showScanSummary(summary);
       this.setStatus(`Index ready · ${summary.volume}`, true);
+      void this.refreshVolumeHealth();
       console.info(
         `[CoreClean v1.0.0] ${summary.volume} Top Directories:`,
         summary.top_directories
@@ -1533,6 +1642,9 @@ class HudController {
             `${report.total_failed} failed, ${report.total_identity_mismatches} identity rejected)`,
           true
         );
+      }
+      if (!report.dry_run) {
+        void this.refreshVolumeHealth();
       }
       if (report.audit_log_path.startsWith("audit_log_skipped")) {
         this.setStatus(
@@ -1626,9 +1738,10 @@ class HudController {
     this.searchResultsEl.replaceChildren(fragment);
     this.searchResultsEl.hidden = false;
     this.searchSummaryEl.hidden = false;
+    const filterText = report.filters.length > 0 ? ` · ${report.filters.join(" · ")}` : "";
     this.searchSummaryEl.textContent = report.truncated
-      ? `${report.returned} of ${report.totalMatches.toLocaleString("en-US")} matches · ${report.elapsedMs} ms`
-      : `${report.totalMatches.toLocaleString("en-US")} matches · ${report.elapsedMs} ms`;
+      ? `${report.returned} of ${report.totalMatches.toLocaleString("en-US")} matches · ${report.elapsedMs} ms${filterText}`
+      : `${report.totalMatches.toLocaleString("en-US")} matches · ${report.elapsedMs} ms${filterText}`;
   }
 
   private async activateSearchHit(index: number): Promise<void> {
@@ -2274,6 +2387,41 @@ async function hydrateVolumes(hud: HudController): Promise<void> {
   }
 }
 
+async function bootCachedIndex(
+  hud: HudController,
+  renderer: SiliconGridRenderer
+): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    return;
+  }
+  const volume = hud.currentVolume();
+  try {
+    const cached = await invoke<CachedIndexReport | null>("load_cached_index", { volume });
+    if (!cached) {
+      return;
+    }
+    renderer.setRootPath(cached.volume);
+    hud.setScanBaselineReady(true);
+    hud.setReclaimableTotal(null);
+    renderer.refreshGpuNodes();
+    void hud.refreshLayoutStatus();
+    void hud.refreshScanDiff();
+    void hud.refreshVolumeHealth();
+    hud.setStatus(
+      `Instant reopen · cached index for ${cached.volume} ` +
+        `(${cached.totalFiles.toLocaleString("en-US")} files, ${formatBytesHuman(cached.totalBytes)})`,
+      true
+    );
+    await startDiskMonitor(cached.volume, hud);
+    const report = await invoke<IncrementalSyncReport>("sync_index_incremental");
+    hud.applyIncrementalReport(report);
+    renderer.refreshGpuNodes();
+    void hud.refreshVolumeHealth();
+  } catch (error) {
+    hud.setStatus(`Cached index unavailable: ${String(error)}`, false);
+  }
+}
+
 async function startDiskMonitor(volume: string, hud: HudController): Promise<void> {
   if (!("__TAURI_INTERNALS__" in window) || !volume) {
     return;
@@ -2305,10 +2453,10 @@ function bootstrap(): void {
       hud.showHoverCallout(node, clientX, clientY);
     },
     onNodeSelect: (node, clientX) => {
-      const inspection = hud.inspectNode(node);
-      // Programmatic focuses (search) report negative coordinates: keep the same die.
-      if (node && clientX >= 0 && inspection?.is_directory) {
-        renderer.drillInto(node, inspection.path);
+      // Left-click only navigates the die. The inspector card opens exclusively
+      // from the right-click "Inspect Details" action.
+      if (node && clientX >= 0 && node.isDirectory) {
+        renderer.drillInto(node, node.path);
       }
     },
     onNodeContextMenu: (node, clientX, clientY) => {
@@ -2326,6 +2474,7 @@ function bootstrap(): void {
   hud.setVolumeChangeHandler((volume) => {
     hud.setScanBaselineReady(false);
     void startDiskMonitor(volume, hud);
+    void hud.refreshVolumeHealth();
   });
   hud.setCameraResetHandler(() => renderer.resetCamera());
   hud.setCameraRecenterHandler(() => renderer.recenterCamera());
@@ -2360,7 +2509,8 @@ function bootstrap(): void {
   });
 
   renderer.start();
-  void hydrateVolumes(hud);
+  void hydrateVolumes(hud).then(() => bootCachedIndex(hud, renderer));
+  void hud.refreshVolumeHealth();
   const titlebar = document.querySelector<HTMLElement>(".titlebar");
   if (titlebar) {
     const syncTitlebarHeight = (): void => {
@@ -2374,6 +2524,7 @@ function bootstrap(): void {
     syncTitlebarHeight();
   }
   let telemetryPollBusy = false;
+  let healthPollTick = 0;
   const telemetryPollId = window.setInterval(async () => {
     if (telemetryPollBusy || !("__TAURI_INTERNALS__" in window)) {
       return;
@@ -2382,6 +2533,10 @@ function bootstrap(): void {
     try {
       const telemetry = await invoke<DiskTelemetry>("get_disk_telemetry");
       hud.updateDiskTelemetry(telemetry);
+      healthPollTick += 1;
+      if (healthPollTick % 4 === 0) {
+        void hud.refreshVolumeHealth();
+      }
     } catch (error) {
       console.warn("Live disk telemetry request failed:", error);
     } finally {

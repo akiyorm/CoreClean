@@ -297,14 +297,23 @@ void main() {
   float meso_lod = smoothstep(64.0, 112.0, size_px);
   float micro_lod = smoothstep(208.0, 272.0, size_px);
 
-  vec3 category_color = vec3(0.22, 0.42, 0.54);
+  // Canonical category palette in src/types/ipc.ts (System #3b82f6, Applications
+  // #06b6d4, User Data #8855f7, Media #f59e0b). CATEGORY_GAIN is the single knob for
+  // die brightness: 1.0 matches the legacy build, lower dims the blocks.
+  const float CATEGORY_GAIN = 0.78;
+  // Pulls block saturation toward its own luminance; 1.0 keeps the raw palette.
+  const float CATEGORY_SATURATION = 0.52;
+  vec3 category_color = vec3(0.533, 0.333, 0.969);
   if (v_meta.y < 0.5) {
-    category_color = vec3(0.25, 0.37, 0.54);
+    category_color = vec3(0.231, 0.510, 0.965);
   } else if (v_meta.y < 1.5) {
-    category_color = vec3(0.40, 0.36, 0.56);
+    category_color = vec3(0.024, 0.714, 0.831);
   } else if (v_meta.y > 2.5) {
-    category_color = vec3(0.62, 0.43, 0.25);
+    category_color = vec3(0.961, 0.620, 0.043);
   }
+  category_color *= CATEGORY_GAIN;
+  float block_luma = dot(category_color, vec3(0.2126, 0.7152, 0.0722));
+  category_color = mix(vec3(block_luma), category_color, CATEGORY_SATURATION);
 
   vec3 light_direction = normalize(vec3(-0.42, 0.34, 0.84));
   float diffuse = max(dot(normalize(v_normal), light_direction), 0.0);
@@ -351,7 +360,7 @@ void main() {
     * clamp(horizontalRoute + verticalRoute, 0.0, 1.0) * cacheLod * 0.2;
   color += vec3(0.19, 0.57, 0.69) * routeVia * cacheLod * 0.12;
   float signal = 0.5 + 0.5 * sin(v_world_pos.x * 32.0 - u_time * 5.2 + v_world_pos.y * 11.0);
-  color += vec3(0.16, 0.68, 0.86) * (1.0 - roof) * smoothstep(0.78, 0.98, signal) * 0.3;
+  color += vec3(0.16, 0.68, 0.86) * (1.0 - roof) * smoothstep(0.78, 0.98, signal) * 0.30;
   float is_aggregate = step(0.5, mod(floor(v_meta.z / 16.0), 2.0));
   vec2 array_cells = fract(v_uv * max(v_px_size / 10.0, vec2(1.0)));
   float array_edges = step(array_cells.x, 0.035) + step(array_cells.y, 0.035);
@@ -363,7 +372,7 @@ void main() {
   color = mix(color, vec3(0.82, 0.20, 0.07), is_junk * u_highlight_junk * 0.24);
   color += vec3(1.0, 0.31, 0.04) * is_junk * junk_pulse * border * u_highlight_junk * 0.8;
   color += vec3(1.0, 0.56, 0.18) * is_junk * junk_pulse * border * u_highlight_junk * 0.45;
-  color += vec3(0.28, 0.86, 1.0) * is_selected * border * 1.8;
+  color += vec3(0.28, 0.86, 1.0) * is_selected * border * 1.4;
   color = mix(color, vec3(0.018, 0.032, 0.052), v_discharge * 0.86);
 
   if (u_discharge_age >= 0.0 && u_discharge_age < 1.2) {

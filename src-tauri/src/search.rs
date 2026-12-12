@@ -25,6 +25,209 @@ const MAX_SEARCH_CANDIDATES: usize = 5_000;
 /// Highest number of parent hops followed while matching a path query.
 const MAX_ANCESTOR_HOPS: usize = 256;
 
+/// Maximum number of extensions accepted by one `type:` filter.
+const MAX_EXTENSION_FILTERS: usize = 16;
+
+/// Maximum length accepted for one extension token.
+const MAX_EXTENSION_CHARS: usize = 16;
+
+/// Deterministic structured query parsed from the HUD search bar.
+///
+/// Free-text words combine with `size:`, `type:`, `category:`, and `path:` filters.
+/// Parsing never allocates per file; the arena scan reuses the parsed bounds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructuredQuery {
+    /// Free-text name/path words (joined with single spaces).
+    pub text: String,
+    /// Inclusive minimum logical size in bytes.
+    pub min_size: Option<u64>,
+    /// Inclusive maximum logical size in bytes.
+    pub max_size: Option<u64>,
+    /// Lowercase extensions matched against file names.
+    pub extensions: Vec<String>,
+    /// Category ids (`0` System, `1` Applications, `2` User Data, `3` Media).
+    pub categories: Vec<u8>,
+    /// Lowercase path substring filter.
+    pub path_contains: Option<String>,
+}
+
+impl StructuredQuery {
+    /// Parses one raw HUD query into free text plus structured filters.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut query = Self::default();
+        let mut words: Vec<&str> = Vec::new();
+        for token in raw.split_whitespace() {
+            let Some((key, value)) = token.split_once(':') else {
+                words.push(token);
+                continue;
+            };
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "The '{key}:' filter needs a value (for example size:>1GB or type:mp4)."
+                ));
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "size" => {
+                    let (min_size, max_size) = parse_size_filter(value)?;
+                    if let Some(min) = min_size {
+                        query.min_size =
+                            Some(query.min_size.map_or(min, |current| current.max(min)));
+                    }
+                    if let Some(max) = max_size {
+                        query.max_size =
+                            Some(query.max_size.map_or(max, |current| current.min(max)));
+                    }
+                }
+                "type" => {
+                    for extension in value.split(',') {
+                        let extension = extension
+                            .trim()
+                            .trim_start_matches('.')
+                            .to_ascii_lowercase();
+                        if extension.is_empty()
+                            || extension.len() > MAX_EXTENSION_CHARS
+                            || !extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+                        {
+                            return Err(format!(
+                                "Invalid type filter '{value}': use extensions such as type:mp4,log."
+                            ));
+                        }
+                        if !query.extensions.contains(&extension) {
+                            query.extensions.push(extension);
+                        }
+                        if query.extensions.len() > MAX_EXTENSION_FILTERS {
+                            return Err(format!(
+                                "A type filter accepts at most {MAX_EXTENSION_FILTERS} extensions."
+                            ));
+                        }
+                    }
+                }
+                "category" => {
+                    for name in value.split(',') {
+                        let category = parse_category_filter(name.trim())?;
+                        if !query.categories.contains(&category) {
+                            query.categories.push(category);
+                        }
+                    }
+                }
+                "path" => {
+                    query.path_contains = Some(value.trim().to_ascii_lowercase());
+                }
+                _ => words.push(token),
+            }
+        }
+        query.text = words.join(" ");
+        Ok(query)
+    }
+
+    /// Returns `true` when at least one structured filter narrows the search.
+    #[must_use]
+    pub fn has_filters(&self) -> bool {
+        self.min_size.is_some()
+            || self.max_size.is_some()
+            || !self.extensions.is_empty()
+            || !self.categories.is_empty()
+            || self.path_contains.is_some()
+    }
+
+    /// English HUD description of every active filter.
+    #[must_use]
+    pub fn describe(&self) -> Vec<String> {
+        let mut filters = Vec::new();
+        if let Some(min) = self.min_size {
+            filters.push(format!("size >= {min} B"));
+        }
+        if let Some(max) = self.max_size {
+            filters.push(format!("size <= {max} B"));
+        }
+        if !self.extensions.is_empty() {
+            filters.push(format!("type {}", self.extensions.join(",")));
+        }
+        if !self.categories.is_empty() {
+            let names: Vec<&str> = self
+                .categories
+                .iter()
+                .map(|category| match category {
+                    0 => "system",
+                    1 => "applications",
+                    3 => "media",
+                    _ => "user data",
+                })
+                .collect();
+            filters.push(format!("category {}", names.join(",")));
+        }
+        if let Some(path) = &self.path_contains {
+            filters.push(format!("path {path}"));
+        }
+        filters
+    }
+}
+
+fn parse_category_filter(name: &str) -> Result<u8, String> {
+    match name.to_ascii_lowercase().as_str() {
+        "system" => Ok(0),
+        "applications" | "apps" | "application" => Ok(1),
+        "user" | "userdata" | "user data" => Ok(2),
+        "media" | "games" => Ok(3),
+        other => Err(format!(
+            "Unknown category filter '{other}': use system, applications, user, or media."
+        )),
+    }
+}
+
+fn parse_size_filter(value: &str) -> Result<(Option<u64>, Option<u64>), String> {
+    let (operator, remainder) = if let Some(rest) = value.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = value.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = value.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = value.strip_prefix('<') {
+        ("<", rest)
+    } else if let Some(rest) = value.strip_prefix('=') {
+        ("=", rest)
+    } else {
+        ("=", value)
+    };
+    let bytes = parse_size_bytes(remainder).ok_or_else(|| {
+        format!("Invalid size filter '{value}': use size:>1GB, size:<500MB, or size:>=250MB.")
+    })?;
+    Ok(match operator {
+        ">" | ">=" => (Some(bytes), None),
+        "<" | "<=" => (None, Some(bytes)),
+        _ => (Some(bytes), Some(bytes)),
+    })
+}
+
+fn parse_size_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let number_end = trimmed
+        .char_indices()
+        .find(|(_, ch)| !ch.is_ascii_digit() && *ch != '.')
+        .map_or(trimmed.len(), |(index, _)| index);
+    let (number, unit) = trimmed.split_at(number_end);
+    let value: f64 = number.parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let multiplier = match unit.trim().to_ascii_uppercase().as_str() {
+        "" | "B" | "BYTES" => 1.0,
+        "K" | "KB" => 1024.0,
+        "M" | "MB" => 1024.0 * 1024.0,
+        "G" | "GB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = value * multiplier;
+    if bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes.round() as u64)
+}
+
 /// One ranked search hit resolved from the MFT arenas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +248,8 @@ pub struct SearchHit {
 #[serde(rename_all = "camelCase")]
 pub struct SearchReport {
     pub query: String,
+    /// English descriptions of the structured filters applied by this search.
+    pub filters: Vec<String>,
     pub total_matches: u64,
     pub returned: usize,
     pub truncated: bool,
@@ -132,6 +337,69 @@ fn ancestors_match(index: &VolumeIndex, node_idx: usize, segments: &[&str]) -> b
     true
 }
 
+/// Returns `true` when the node passes every structured filter of `query`.
+fn node_matches_filters(index: &VolumeIndex, node_idx: usize, query: &StructuredQuery) -> bool {
+    let Some(node) = index.nodes.get(node_idx) else {
+        return false;
+    };
+    if query.min_size.is_some_and(|min| node.size < min) {
+        return false;
+    }
+    if query.max_size.is_some_and(|max| node.size > max) {
+        return false;
+    }
+    if !query.categories.is_empty()
+        && !query
+            .categories
+            .contains(&(category_id_for_node(index, node_idx) as u8))
+    {
+        return false;
+    }
+    if !query.extensions.is_empty() {
+        if node.is_dir() {
+            return false;
+        }
+        let name = index.node_name(node_idx);
+        let Some(dot) = name.rfind('.') else {
+            return false;
+        };
+        let extension = name[dot + 1..].to_ascii_lowercase();
+        if !query.extensions.contains(&extension) {
+            return false;
+        }
+    }
+    if let Some(needle) = &query.path_contains {
+        if !path_contains_match(index, node_idx, needle) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Case-insensitive path filter; folder-name needles never materialize full paths.
+fn path_contains_match(index: &VolumeIndex, node_idx: usize, needle: &str) -> bool {
+    if needle.contains('\\') || needle.contains('/') {
+        return contains_ignore_ascii_case(&index.build_full_path(node_idx), needle);
+    }
+    let mut cursor = node_idx;
+    let mut hops = 0usize;
+    while cursor != 0 && hops < MAX_ANCESTOR_HOPS {
+        if contains_ignore_ascii_case(index.node_name(cursor), needle) {
+            return true;
+        }
+        let Some(node) = index.nodes.get(cursor) else {
+            return false;
+        };
+        let parent = node.parent_frn as usize;
+        if parent == cursor || parent >= index.nodes.len() {
+            break;
+        }
+        cursor = parent;
+        hops += 1;
+    }
+    false
+}
+
 /// Searches file and directory names, and optionally the parent path chain.
 pub fn search_index(
     index: &VolumeIndex,
@@ -145,8 +413,11 @@ pub fn search_index(
             "Search queries are limited to {MAX_SEARCH_QUERY_BYTES} characters."
         ));
     }
+    let parsed = StructuredQuery::parse(trimmed)?;
+    let filters = parsed.describe();
     let empty = SearchReport {
         query: trimmed.to_string(),
+        filters: filters.clone(),
         total_matches: 0,
         returned: 0,
         truncated: false,
@@ -157,13 +428,15 @@ pub fn search_index(
         return Ok(empty);
     }
 
-    let segments: Vec<&str> = trimmed
+    let segments: Vec<&str> = parsed
+        .text
         .split(['\\', '/'])
         .filter(|segment| !segment.is_empty())
         .collect();
-    let Some(name_segment) = segments.last().map(|segment| segment.to_ascii_lowercase()) else {
+    let name_segment = segments.last().map(|segment| segment.to_ascii_lowercase());
+    if name_segment.is_none() && !parsed.has_filters() {
         return Ok(empty);
-    };
+    }
     let accepts_path = segments.len() > 1;
     let limit = limit.clamp(1, MAX_SEARCH_RESULTS);
 
@@ -173,10 +446,17 @@ pub fn search_index(
         if node_idx == NTFS_ROOT_FRN as usize || !node.is_in_use() {
             continue;
         }
-        let Some(rank) = name_match_rank(index.node_name(node_idx), &name_segment) else {
-            continue;
+        let rank = match name_segment.as_deref() {
+            Some(segment) => match name_match_rank(index.node_name(node_idx), segment) {
+                Some(rank) => rank,
+                None => continue,
+            },
+            None => 2,
         };
         if accepts_path && !ancestors_match(index, node_idx, &segments) {
+            continue;
+        }
+        if !node_matches_filters(index, node_idx, &parsed) {
             continue;
         }
         total_matches = total_matches.saturating_add(1);
@@ -216,6 +496,7 @@ pub fn search_index(
     let returned = hits.len();
     Ok(SearchReport {
         query: trimmed.to_string(),
+        filters,
         total_matches,
         returned,
         truncated: total_matches > returned as u64,
@@ -398,5 +679,121 @@ mod tests {
             "a top-level directory focuses the volume root"
         );
         assert!(resolve_layout_root(&index, 4).is_err());
+    }
+
+    #[test]
+    fn structured_query_parses_filters_and_free_text() {
+        let parsed = StructuredQuery::parse(
+            "cache size:>1GB type:Mp4,.log category:apps,user path:C:\\Users",
+        )
+        .expect("query parses");
+        assert_eq!(parsed.text, "cache");
+        assert_eq!(parsed.min_size, Some(1024 * 1024 * 1024));
+        assert_eq!(parsed.max_size, None);
+        assert_eq!(parsed.extensions, vec!["mp4", "log"]);
+        assert_eq!(parsed.categories, vec![1, 2]);
+        assert_eq!(parsed.path_contains.as_deref(), Some("c:\\users"));
+        assert!(parsed.has_filters());
+        assert_eq!(parsed.describe().len(), 4);
+
+        let bounded =
+            StructuredQuery::parse("size:<=250MB size:>=10KB").expect("bounded query parses");
+        assert_eq!(bounded.min_size, Some(10 * 1024));
+        assert_eq!(bounded.max_size, Some(250 * 1024 * 1024));
+        assert!(bounded.text.is_empty());
+
+        let exact = StructuredQuery::parse("size:1.5GB").expect("decimal sizes parse");
+        assert_eq!(exact.min_size, Some(3 * 1024 * 1024 * 1024 / 2));
+        assert_eq!(exact.max_size, exact.min_size);
+
+        let plain = StructuredQuery::parse("notes:2024").expect("unknown keys stay free text");
+        assert_eq!(plain.text, "notes:2024");
+        assert!(!plain.has_filters());
+    }
+
+    #[test]
+    fn structured_query_rejects_malformed_filters() {
+        for query in [
+            "size:",
+            "size:>1XB",
+            "size:>abc",
+            "type:mp4,",
+            "type:exe!x",
+            "category:games2",
+        ] {
+            assert!(
+                StructuredQuery::parse(query).is_err(),
+                "'{query}' must be rejected"
+            );
+        }
+        assert!(search_index(&search_index_fixture(), "size:>1XB", 10).is_err());
+    }
+
+    #[test]
+    fn structured_filters_narrow_name_and_filter_only_searches() {
+        let index = search_index_fixture();
+
+        assert_eq!(
+            search_index(&index, "cache size:>1KB", 10)
+                .expect("min size matches")
+                .total_matches,
+            1
+        );
+        assert_eq!(
+            search_index(&index, "cache size:<1KB", 10)
+                .expect("max size excludes")
+                .total_matches,
+            0
+        );
+        assert_eq!(
+            search_index(&index, "cache size:<=2KB", 10)
+                .expect("inclusive bound matches")
+                .total_matches,
+            1
+        );
+
+        let typed = search_index(&index, "type:tmp", 10).expect("filter-only search");
+        assert_eq!(typed.total_matches, 1);
+        assert_eq!(typed.hits[0].name, "cache_01.tmp");
+        assert_eq!(typed.filters, vec![String::from("type tmp")]);
+
+        assert_eq!(
+            search_index(&index, "type:log", 10)
+                .expect("unmatched extension")
+                .total_matches,
+            0
+        );
+        assert_eq!(
+            search_index(&index, "category:user", 10)
+                .expect("category filter")
+                .total_matches,
+            6,
+            "every fixture entry lives under the Users root"
+        );
+        assert_eq!(
+            search_index(&index, "category:system", 10)
+                .expect("category filter")
+                .total_matches,
+            0
+        );
+        assert_eq!(
+            search_index(&index, "path:temp", 10)
+                .expect("ancestor path filter")
+                .total_matches,
+            2,
+            "the Temp folder and its child file match"
+        );
+        assert_eq!(
+            search_index(&index, r"path:users\emre", 10)
+                .expect("full path filter")
+                .total_matches,
+            5
+        );
+        assert_eq!(
+            search_index(&index, "path:windows", 10)
+                .expect("non-matching path filter")
+                .total_matches,
+            0
+        );
     }
 }

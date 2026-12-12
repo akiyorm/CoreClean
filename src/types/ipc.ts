@@ -13,7 +13,30 @@ export const GPU_NODE_LABEL_FIELDS = 11;
 export const GPU_NODE_LABEL_SEPARATOR = "\0";
 
 /** Category display names indexed by the `category_id` field. */
-export const GPU_CATEGORY_NAMES = ["System", "Applications", "User Data", "Media/Games"] as const;
+export const GPU_CATEGORY_NAMES = ["System", "Applications", "User Data", "Media"] as const;
+
+/**
+ * Canonical category hues. Keep in lockstep with the `category_color` branches of the
+ * silicon fragment shader, which renders them through its muted gain/saturation knobs.
+ */
+export const GPU_CATEGORY_COLORS = ["#3b82f6", "#06b6d4", "#8855f7", "#f59e0b"] as const;
+
+/**
+ * Muted-but-brighter accents for the small UI surfaces (hover tooltip, legend swatches):
+ * the same hues as the die head at gain 0.92 / saturation 0.62.
+ */
+export const GPU_CATEGORY_ACCENT_COLORS = ["#4d75b7", "#379bac", "#7356b2", "#c69440"] as const;
+
+/** Returns the accent color of one `category_id`. */
+export function categoryColorFor(categoryId: number): string {
+  return GPU_CATEGORY_ACCENT_COLORS[categoryId] ?? GPU_CATEGORY_ACCENT_COLORS[2];
+}
+
+/** Returns the accent color of one category display name. */
+export function categoryColorForName(name: string): string {
+  const index = GPU_CATEGORY_NAMES.indexOf(name as (typeof GPU_CATEGORY_NAMES)[number]);
+  return index >= 0 ? GPU_CATEGORY_ACCENT_COLORS[index] : GPU_CATEGORY_ACCENT_COLORS[2];
+}
 
 /** Snapshot comparison kinds carried by the label diff field. */
 export const GPU_DIFF_KIND_NAMES = ["Unchanged", "Added", "Removed", "Grown", "Shrunk"] as const;
