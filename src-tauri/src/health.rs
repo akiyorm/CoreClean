@@ -6,9 +6,9 @@
 //! "Insufficient history" status when a growth estimate cannot be trusted.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
 use crate::incremental::UsnJournalData;
@@ -21,6 +21,7 @@ pub const MIN_SAMPLE_SPACING_SECONDS: i64 = 3_600;
 
 /// Number of most recent samples kept per volume.
 pub const MAX_SAMPLES_PER_VOLUME: usize = 240;
+const USAGE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One recorded volume usage sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,7 +289,7 @@ pub fn build_volume_health(
 }
 
 fn default_db_path() -> PathBuf {
-    crate::cleaner::resolve_audit_db_path(None)
+    crate::cleaner::default_audit_db_path()
 }
 
 fn open_db(db_path: &Path) -> Result<Connection, String> {
@@ -298,6 +299,13 @@ fn open_db(db_path: &Path) -> Result<Connection, String> {
     }
     let connection = Connection::open(db_path)
         .map_err(|error| format!("Failed to open the volume health database: {error}"))?;
+    connection.busy_timeout(USAGE_BUSY_TIMEOUT)
+        .map_err(|error| format!("Failed to set the volume health database timeout: {error}"))?;
+    let journal_mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(|error| format!("Failed to enable WAL for volume usage samples: {error}"))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(String::from("The volume usage database could not enter WAL mode."));
+    }
     connection
         .execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS {VOLUME_USAGE_TABLE} (
@@ -322,27 +330,25 @@ pub fn record_usage_sample_in(
     free_bytes: u64,
     now_unix: i64,
 ) -> Result<bool, String> {
-    let connection = open_db(db_path)?;
+    let (volume, _) = crate::mft::normalize_volume_spec(volume)?;
+    let mut connection = open_db(db_path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("Failed to start a volume usage transaction: {error}"))?;
+    let last: Option<i64> = transaction
+        .query_row(
+            &format!("SELECT captured_unix FROM {VOLUME_USAGE_TABLE}
+                      WHERE volume_root = ?1 ORDER BY captured_unix DESC, id DESC LIMIT 1"),
+            params![volume],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read the latest volume usage sample: {error}"))?;
+    if last.is_some_and(|captured| now_unix.saturating_sub(captured) < MIN_SAMPLE_SPACING_SECONDS) {
+        return Ok(false);
+    }
     let used_bytes =
         i64::try_from(total_bytes.saturating_sub(free_bytes.min(total_bytes))).unwrap_or(i64::MAX);
-    let last: Option<(i64, i64)> = connection
-        .query_row(
-            &format!(
-                "SELECT captured_unix, used_bytes FROM {VOLUME_USAGE_TABLE}
-                 WHERE volume_root = ?1 ORDER BY captured_unix DESC, id DESC LIMIT 1"
-            ),
-            params![volume],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .ok();
-    if let Some((last_unix, last_used)) = last {
-        if now_unix.saturating_sub(last_unix) < MIN_SAMPLE_SPACING_SECONDS
-            && last_used == used_bytes
-        {
-            return Ok(false);
-        }
-    }
-    connection
+    transaction
         .execute(
             &format!(
                 "INSERT INTO {VOLUME_USAGE_TABLE} (volume_root, captured_unix, used_bytes, total_bytes)
@@ -356,7 +362,7 @@ pub fn record_usage_sample_in(
             ],
         )
         .map_err(|error| format!("Failed to record the volume usage sample: {error}"))?;
-    connection
+    transaction
         .execute(
             &format!(
                 "DELETE FROM {VOLUME_USAGE_TABLE} WHERE volume_root = ?1 AND id NOT IN (
@@ -367,16 +373,33 @@ pub fn record_usage_sample_in(
             params![volume],
         )
         .map_err(|error| format!("Failed to prune old volume usage samples: {error}"))?;
+    transaction.commit()
+        .map_err(|error| format!("Failed to commit the volume usage sample: {error}"))?;
     Ok(true)
 }
 
 /// Loads the historical usage samples of one volume, oldest first.
 pub fn load_usage_samples_in(db_path: &Path, volume: &str) -> Result<Vec<UsageSample>, String> {
-    let connection = open_db(db_path)?;
+    let (volume, _) = crate::mft::normalize_volume_spec(volume)?;
+    if !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let connection = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("Failed to open volume usage history: {error}"))?;
+    connection.busy_timeout(USAGE_BUSY_TIMEOUT)
+        .map_err(|error| format!("Failed to set the volume health database timeout: {error}"))?;
+    let has_samples: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        [VOLUME_USAGE_TABLE],
+        |row| row.get(0),
+    ).map_err(|error| format!("Failed to check volume usage history: {error}"))?;
+    if !has_samples {
+        return Ok(Vec::new());
+    }
     let mut statement = connection
         .prepare(&format!(
             "SELECT captured_unix, used_bytes, total_bytes FROM {VOLUME_USAGE_TABLE}
-             WHERE volume_root = ?1 ORDER BY captured_unix ASC, id ASC LIMIT {MAX_SAMPLES_PER_VOLUME}"
+             WHERE volume_root = ?1 ORDER BY captured_unix DESC, id DESC LIMIT {MAX_SAMPLES_PER_VOLUME}"
         ))
         .map_err(|error| format!("Failed to read volume usage samples: {error}"))?;
     let rows = statement
@@ -388,8 +411,10 @@ pub fn load_usage_samples_in(db_path: &Path, volume: &str) -> Result<Vec<UsageSa
             })
         })
         .map_err(|error| format!("Failed to query volume usage samples: {error}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to decode volume usage samples: {error}"))
+    let mut samples = rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to decode volume usage samples: {error}"))?;
+    samples.reverse();
+    Ok(samples)
 }
 
 /// Records one usage sample in the default CoreClean database.
@@ -562,28 +587,67 @@ mod tests {
     }
 
     #[test]
-    fn usage_samples_are_recorded_deduplicated_and_loaded() {
+    fn forecast_spacing_is_hourly_even_when_usage_changes() {
         let db = sandbox_db("samples");
         let start = 1_700_000_000;
         assert!(record_usage_sample_in(&db, "C:\\", 100 * GIB, 60 * GIB, start).expect("record"));
         assert!(
-            !record_usage_sample_in(&db, "C:\\", 100 * GIB, 60 * GIB, start + 60)
-                .expect("deduplicate"),
-            "a sample within the spacing window with the same usage is skipped"
+            !record_usage_sample_in(&db, "c:", 100 * GIB, 58 * GIB, start + 3_599)
+                .expect("enforce hourly spacing"),
+            "a change in usage must not bypass the hourly spacing"
         );
         assert!(
-            record_usage_sample_in(&db, "C:\\", 100 * GIB, 58 * GIB, start + 7_200)
-                .expect("record growth")
+            record_usage_sample_in(&db, "C:\\", 100 * GIB, 60 * GIB, start + 3_600)
+                .expect("record an unchanged hourly value for the forecast")
         );
 
         let samples = load_usage_samples_in(&db, "C:\\").expect("load");
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].used_bytes, 40 * GIB);
-        assert_eq!(samples[1].used_bytes, 42 * GIB);
+        assert_eq!(samples[1].used_bytes, 40 * GIB);
+        assert_eq!(samples[1].captured_unix - samples[0].captured_unix, 3_600);
         assert!(load_usage_samples_in(&db, "D:\\")
             .expect("load empty")
             .is_empty());
 
         let _ = std::fs::remove_dir_all(db.parent().expect("sandbox parent"));
+    }
+
+    #[test]
+    fn hourly_insert_and_retention_roll_back_together() {
+        let db = sandbox_db("rollback");
+        let conn = open_db(&db).unwrap();
+        let start = 1_700_000_000;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+        let timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(timeout_ms, USAGE_BUSY_TIMEOUT.as_millis() as i64);
+        for hour in 0..MAX_SAMPLES_PER_VOLUME as i64 {
+            conn.execute(
+                "INSERT INTO volume_usage_snapshots (volume_root, captured_unix, used_bytes, total_bytes)
+                 VALUES (?1, ?2, 40, 100)",
+                params!["C:\\", start + hour * MIN_SAMPLE_SPACING_SECONDS],
+            ).unwrap();
+        }
+        assert!(record_usage_sample_in(&db, "D:\\", 100, 50, start).unwrap());
+        conn.execute_batch(
+            "CREATE TRIGGER fail_prune BEFORE DELETE ON volume_usage_snapshots
+             BEGIN SELECT RAISE(ABORT, 'verify sample rollback'); END;",
+        ).unwrap();
+        let next = start + MAX_SAMPLES_PER_VOLUME as i64 * MIN_SAMPLE_SPACING_SECONDS;
+        assert!(record_usage_sample_in(&db, "C:\\", 100, 58, next).is_err());
+        let kept = load_usage_samples_in(&db, "C:\\").unwrap();
+        assert_eq!(kept.len(), MAX_SAMPLES_PER_VOLUME);
+        assert_eq!(kept[0].captured_unix, start);
+        assert_eq!(kept.last().unwrap().captured_unix, next - MIN_SAMPLE_SPACING_SECONDS);
+        conn.execute_batch("DROP TRIGGER fail_prune").unwrap();
+        assert!(record_usage_sample_in(&db, "C:\\", 100, 58, next).unwrap());
+        let kept = load_usage_samples_in(&db, "C:\\").unwrap();
+        assert_eq!(kept.len(), MAX_SAMPLES_PER_VOLUME);
+        assert_eq!(kept[0].captured_unix, start + MIN_SAMPLE_SPACING_SECONDS);
+        assert_eq!(kept.last().unwrap().captured_unix, next);
+        assert_eq!(load_usage_samples_in(&db, "D:\\").unwrap().len(), 1);
+        drop(conn);
+        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
     }
 }

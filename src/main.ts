@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { version as appVersion } from "../package.json";
 import "./styles.css";
+import { coalesceVolumeRequests } from "./volume_health_requests";
 import { GpuNodeRect, SiliconGridRenderer } from "./renderer/silicon_grid";
 import { GPU_DIFF_KIND_NAMES, categoryColorForName } from "./types/ipc";
 import type { DriveDisplayInfo } from "./types/ipc";
@@ -44,6 +47,7 @@ interface CleanCandidateItem {
 
 interface CleanReport {
   dry_run: boolean;
+  plan_token?: string | null;
   total_matched_files: number;
   total_bytes_targeted: number;
   total_bytes_freed: number;
@@ -149,18 +153,22 @@ interface VolumeHealth {
 
 interface IncrementalSyncReport {
   applied: boolean;
+  volume: string;
   requiresFullRescan: boolean;
   reason: string;
   created: number;
   deleted: number;
   renamed: number;
   resized: number;
+  updated: number;
   replayedRecords: number;
   totalFiles: number;
   totalDirs: number;
   totalBytes: number;
   nextUsn: number;
   layoutRevision: number;
+  layoutChanged: boolean;
+  returnedToRoot: boolean;
 }
 
 interface ScanDiffEntry {
@@ -446,13 +454,23 @@ class HudController {
   private settingsScanStats = new Map<string, RuleCleanSummary>();
   private readonly collapsedCleanerGroups = new Set<string>();
   private readonly layoutStatusEl: HTMLElement;
-  private readonly volumeHealthPanelEl: HTMLDetailsElement;
+  private readonly volumeHealthDialogEl: HTMLDialogElement;
   private readonly volumeHealthMetricsEl: HTMLElement;
   private readonly volumeHealthDetailEl: HTMLElement;
+  private readonly volumeHealthRequest = coalesceVolumeRequests((volume) => {
+    if (!this.isVolumeHealthVisible() || this.currentVolume().toUpperCase() !== volume) {
+      return Promise.reject(new Error("Volume health request is no longer current."));
+    }
+    return invoke<VolumeHealth>("get_volume_health", { volume });
+  });
+  private currentHealthResponse: Promise<VolumeHealth> | null = null;
+  private volumeHealthTimer: number | null = null;
 
-  private searchFocusHandler: ((nodeIndex: number) => Promise<void>) | null = null;
+  private searchFocusHandler: ((hit: SearchHit) => Promise<void>) | null = null;
   private searchDebounceId: number | null = null;
   private searchRequestToken = 0;
+  private searchBusy = false;
+  private pendingSearchQuery: string | null = null;
   private searchHits: SearchHit[] = [];
   private searchActiveIndex = -1;
 
@@ -480,8 +498,11 @@ class HudController {
   private currentPathDepth = 0;
   private lastDryRunReport: CleanReport | null = null;
   private lastDiskTelemetryKey = "";
-  private lastChangedItems = 0;
+  private pendingMapNotificationChanges = 0;
   private scanBaselineReady = false;
+  private indexSelectionRevision = 0;
+  private scanDiffBusy = false;
+  private scanDiffPending = false;
   private fullRescanRequired = false;
   private scanToastTimerId: number | null = null;
   private mapToastTimerId: number | null = null;
@@ -567,7 +588,9 @@ class HudController {
     const selectNoneRulesBtnEl = document.getElementById("btn-select-none-rules");
     const resetRulesBtnEl = document.getElementById("btn-reset-rules");
     const layoutStatusEl = document.getElementById("layout-status");
-    const volumeHealthPanelEl = document.getElementById("volume-health-panel");
+    const volumeHealthDialogEl = document.getElementById("volume-health-dialog");
+    const volumeHealthBtn = document.getElementById("btn-volume-health");
+    const closeVolumeHealthBtn = document.getElementById("btn-volume-health-close");
     const volumeHealthMetricsEl = document.getElementById("volume-health-metrics");
     const volumeHealthDetailEl = document.getElementById("volume-health-detail");
     const auditToggleBtn = document.getElementById("btn-audit-toggle");
@@ -655,7 +678,9 @@ class HudController {
       !(selectNoneRulesBtnEl instanceof HTMLButtonElement) ||
       !(resetRulesBtnEl instanceof HTMLButtonElement) ||
       !layoutStatusEl ||
-      !(volumeHealthPanelEl instanceof HTMLDetailsElement) ||
+      !(volumeHealthDialogEl instanceof HTMLDialogElement) ||
+      !(volumeHealthBtn instanceof HTMLButtonElement) ||
+      !(closeVolumeHealthBtn instanceof HTMLButtonElement) ||
       !volumeHealthMetricsEl ||
       !volumeHealthDetailEl
     ) {
@@ -737,7 +762,7 @@ class HudController {
     this.selectNoneRulesBtnEl = selectNoneRulesBtnEl;
     this.resetRulesBtnEl = resetRulesBtnEl;
     this.layoutStatusEl = layoutStatusEl;
-    this.volumeHealthPanelEl = volumeHealthPanelEl;
+    this.volumeHealthDialogEl = volumeHealthDialogEl;
     this.volumeHealthMetricsEl = volumeHealthMetricsEl;
     this.volumeHealthDetailEl = volumeHealthDetailEl;
     this.contextMenuButtons = Array.from(
@@ -787,11 +812,18 @@ class HudController {
         this.searchResultsEl.hidden = false;
       }
     });
-    this.volumeHealthPanelEl.addEventListener("toggle", () => {
-      if (this.volumeHealthPanelEl.open) {
-        void this.refreshVolumeHealth();
-      }
+    volumeHealthBtn.addEventListener("click", () => {
+      this.volumeHealthMetricsEl.hidden = true;
+      this.volumeHealthDetailEl.textContent = `Loading volume health for ${this.currentVolume()}…`;
+      this.volumeHealthDialogEl.showModal();
+      this.refreshVisibleVolumeHealth();
     });
+    closeVolumeHealthBtn.addEventListener("click", () => this.closeVolumeHealth());
+    this.volumeHealthDialogEl.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      this.closeVolumeHealth();
+    });
+    document.addEventListener("visibilitychange", this.refreshVisibleVolumeHealth);
     this.refreshDiffBtnEl.addEventListener("click", () => {
       void this.refreshScanDiff();
     });
@@ -861,12 +893,15 @@ class HudController {
       }
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !this.volumeHealthDialogEl.open) {
         this.closeContextMenu();
         this.dismissSelectedNode();
       }
     });
-    window.addEventListener("resize", () => this.closeContextMenu());
+    window.addEventListener("resize", () => {
+      this.closeContextMenu();
+      this.scrollBreadcrumbToEnd();
+    });
     this.breadcrumbEl.addEventListener(
       "wheel",
       (event) => {
@@ -919,11 +954,11 @@ class HudController {
     this.breadcrumbEl.addEventListener("pointercancel", finishBreadcrumbDrag);
 
     this.cleanBtnEl.addEventListener("click", () => {
-      void this.runCleanerPass(false);
+      void this.runPreviewClean();
     });
 
     this.refreshPreviewBtnEl.addEventListener("click", () => {
-      void this.runCleanerPass(false);
+      void this.runPreviewClean();
     });
 
     this.executeCleanBtnEl.addEventListener("click", () => {
@@ -932,7 +967,7 @@ class HudController {
 
     this.confirmCleanBtnEl.addEventListener("click", () => {
       this.confirmCleanPanelEl.hidden = true;
-      void this.runCleanerPass(true);
+      void this.runExecuteClean();
     });
 
     this.cancelCleanBtnEl.addEventListener("click", () => {
@@ -969,7 +1004,7 @@ class HudController {
       }
     });
     this.previewCleanBtnEl.addEventListener("click", () => {
-      void this.runCleanerPass(false);
+      void this.runPreviewClean();
     });
 
     for (const button of this.categoryButtons) {
@@ -998,11 +1033,14 @@ class HudController {
     });
 
     this.mapRefreshTimerId = window.setInterval(() => {
-      void this.runScheduledMapRefresh();
+      this.showScheduledMapNotification();
     }, MAP_REFRESH_INTERVAL_MS);
   }
 
   public dispose(): void {
+    this.clearVolumeHealthTimer();
+    this.currentHealthResponse = null;
+    document.removeEventListener("visibilitychange", this.refreshVisibleVolumeHealth);
     if (this.scanToastTimerId !== null) {
       window.clearTimeout(this.scanToastTimerId);
       this.scanToastTimerId = null;
@@ -1112,7 +1150,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
   }
 
-  private async runScheduledMapRefresh(): Promise<void> {
+  private showScheduledMapNotification(): void {
     if (this.busy) {
       return;
     }
@@ -1124,34 +1162,17 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       );
       return;
     }
-    if (!this.scanBaselineReady || this.lastChangedItems <= 0) {
+    const changes = this.pendingMapNotificationChanges;
+    if (!this.scanBaselineReady || changes === 0) {
       return;
     }
 
-    const changes = this.lastChangedItems;
-    try {
-      this.mapUpdateHandler?.(false);
-      if ("__TAURI_INTERNALS__" in window) {
-        const volume = this.volumeSelectEl.value;
-        if (volume) {
-          const telemetry = await invoke<DiskTelemetry>("start_disk_monitor", { volume });
-          this.updateDiskTelemetry(telemetry);
-        }
-      }
-      this.showMapToast(
-        "Map refreshed",
-        `${changes.toLocaleString("en-US")} file system changes were applied to the live map.`,
-        false
-      );
-      this.setStatus(
-        `Map refreshed with ${changes.toLocaleString("en-US")} indexed changes.`,
-        true
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.setStatus(`Scheduled map refresh failed: ${message}`, false);
-      this.showMapToast("Map refresh failed", message, true);
-    }
+    this.pendingMapNotificationChanges = 0;
+    this.showMapToast(
+      "Map refreshed",
+      `${changes.toLocaleString("en-US")} indexed changes were applied to the live map.`,
+      false
+    );
   }
 
   public setMapUpdateHandler(handler: (discharge: boolean) => void): void {
@@ -1348,7 +1369,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
         break;
       case "preview-clean":
         if (node.reclaimable) {
-          await this.runCleanerPass(false);
+          await this.runPreviewClean();
         }
         break;
       case "inspect":
@@ -1357,6 +1378,10 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       default:
         this.setStatus(`Unknown context menu action: ${action}`, false);
     }
+  }
+
+  private scrollBreadcrumbToEnd(): void {
+    this.breadcrumbEl.scrollTo({ left: this.breadcrumbEl.scrollWidth, behavior: "instant" });
   }
 
   public setBreadcrumb(path: string, depth: number): void {
@@ -1401,6 +1426,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       fragment.appendChild(button);
     });
     this.breadcrumbEl.replaceChildren(fragment);
+    this.scrollBreadcrumbToEnd();
     this.breadcrumbEl.setAttribute("aria-label", `Current folder: ${path}`);
     this.currentPathDepth = depth;
     this.upFolderBtnEl.disabled = depth === 0;
@@ -1423,7 +1449,9 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
   }
 
   public updateDiskTelemetry(telemetry: DiskTelemetry): void {
-    this.lastChangedItems = telemetry.changed_items;
+    if (telemetry.volume.toUpperCase() !== this.currentVolume().toUpperCase()) {
+      return;
+    }
     const total = Math.max(0, telemetry.total_bytes);
     const free = Math.min(total, Math.max(0, telemetry.free_bytes));
     const used = Math.max(0, total - free);
@@ -1450,18 +1478,51 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     return this.volumeSelectEl.value || "C:\\";
   }
 
-  /** Reads capacity, USN journal health, and the fill projection from the backend. */
-  public async refreshVolumeHealth(): Promise<void> {
-    if (!("__TAURI_INTERNALS__" in window)) {
-      return;
+  private isVolumeHealthVisible(): boolean {
+    return this.volumeHealthDialogEl.open && !document.hidden;
+  }
+
+  private closeVolumeHealth(): void {
+    this.clearVolumeHealthTimer();
+    this.currentHealthResponse = null;
+    this.volumeHealthDialogEl.close();
+  }
+
+  private clearVolumeHealthTimer(): void {
+    if (this.volumeHealthTimer !== null) {
+      window.clearTimeout(this.volumeHealthTimer);
+      this.volumeHealthTimer = null;
     }
+  }
+
+  private readonly refreshVisibleVolumeHealth = (): void => {
+    if (this.isVolumeHealthVisible()) {
+      void this.refreshVolumeHealth();
+    } else {
+      this.clearVolumeHealthTimer();
+    }
+  };
+
+  /** Reads capacity, USN status and the existing forecast samples for the selected volume. */
+  public async refreshVolumeHealth(fresh = false): Promise<void> {
+    if (!this.isVolumeHealthVisible() || !("__TAURI_INTERNALS__" in window)) return;
+    this.clearVolumeHealthTimer();
+    this.volumeHealthTimer = window.setTimeout(this.refreshVisibleVolumeHealth, 60_000);
+    const volume = this.currentVolume();
+    const request = this.volumeHealthRequest(volume, fresh);
+    if (request === this.currentHealthResponse) return;
+    this.currentHealthResponse = request;
+    const isCurrent = (): boolean =>
+      this.isVolumeHealthVisible() && this.currentHealthResponse === request && this.currentVolume() === volume;
     try {
-      const health = await invoke<VolumeHealth>("get_volume_health", {
-        volume: this.currentVolume(),
-      });
-      this.renderVolumeHealth(health);
+      const health = await request;
+      if (isCurrent()) this.renderVolumeHealth(health);
     } catch (error) {
-      this.volumeHealthDetailEl.textContent = `Volume health unavailable: ${String(error)}`;
+      if (isCurrent()) {
+        this.volumeHealthDetailEl.textContent = `Volume health unavailable: ${String(error)}`;
+      }
+    } finally {
+      if (this.currentHealthResponse === request) this.currentHealthResponse = null;
     }
   }
 
@@ -1471,6 +1532,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
         ? `${(health.indexAgeSeconds / 3600).toFixed(1)} h`
         : "Not indexed";
     this.renderMetricCells(this.volumeHealthMetricsEl, [
+      ["Volume", health.volume],
       [
         "Capacity",
         `${formatBytesHuman(health.usedBytes)} used / ${formatBytesHuman(health.totalBytes)}`,
@@ -1491,10 +1553,13 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       health.journalStatus,
       health.fillProjection,
       `Last scan: ${lastScan}.`,
-    ].join(" ");
+    ].join("\n");
+    this.volumeHealthMetricsEl.hidden = false;
   }
 
   public setScanBaselineReady(ready: boolean): void {
+    this.indexSelectionRevision++;
+    this.pendingMapNotificationChanges = 0;
     this.scanBaselineReady = ready;
     this.fullRescanRequired = false;
     if (!ready) {
@@ -1554,7 +1619,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     if (this.busy) {
       return;
     }
-    if (!this.lastDryRunReport) {
+    if (!this.lastDryRunReport || !this.lastDryRunReport.plan_token) {
       this.setStatus("Run a fresh Dry-Run Preview before confirming cleanup.", false);
       return;
     }
@@ -1706,15 +1771,15 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       this.scanCompleteHandler?.(summary.volume);
       this.setReclaimableTotal(null);
       this.clearSearchResults();
-      void this.refreshScanDiff();
+      this.refreshVisibleScanDiff();
       void this.refreshLayoutStatus();
       void this.refreshCleanerRules();
       this.mapUpdateHandler?.(false);
       this.showScanSummary(summary);
       this.setStatus(`Index ready · ${summary.volume}`, true);
-      void this.refreshVolumeHealth();
+      void this.refreshVolumeHealth(true);
       console.info(
-        `[CoreClean v1.0.0] ${summary.volume} Top Directories:`,
+        `[CoreClean v${appVersion}] ${summary.volume} Top Directories:`,
         summary.top_directories
       );
     } catch (err) {
@@ -1726,7 +1791,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
   }
 
-  public async runCleanerPass(execute: boolean): Promise<void> {
+  public async runPreviewClean(): Promise<void> {
     if (this.busy) {
       return;
     }
@@ -1735,60 +1800,51 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       return;
     }
 
-    if (!execute) {
-      this.lastDryRunReport = null;
-    }
+    this.lastDryRunReport = null;
     this.setBusyState(true);
-    this.setStatus(
-      execute
-        ? "Executing deterministic cleanup with safelist verification..."
-        : "Evaluating deterministic TOML cleaner rules (Dry-Run)...",
-      true
-    );
+    this.setStatus("Evaluating deterministic TOML cleaner rules (Dry-Run)...", true);
 
     try {
-      const report = await invoke<CleanReport>("preview_or_clean", {
+      const report = await invoke<CleanReport>("preview_clean", {
         options: {
-          execute,
           rule_ids: [],
+        },
+      });
+      await this.applyCleanReport(report, false);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.setStatus(`Cleaner Preview Error: ${message}`, false);
+    } finally {
+      this.setBusyState(false);
+    }
+  }
+
+  public async runExecuteClean(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    if (!("__TAURI_INTERNALS__" in window)) {
+      this.setStatus("Tauri IPC unavailable in standalone browser mode", false);
+      return;
+    }
+    const planToken = this.lastDryRunReport?.plan_token;
+    if (!planToken) {
+      this.setStatus("Run a fresh Dry-Run Preview before confirming cleanup.", false);
+      return;
+    }
+
+    this.lastDryRunReport = null;
+    this.setBusyState(true);
+    this.setStatus("Executing deterministic cleanup with safelist verification...", true);
+
+    try {
+      const report = await invoke<CleanReport>("execute_clean", {
+        options: {
+          plan_token: planToken,
           schedule_locked_on_reboot: false,
         },
       });
-
-      if (execute) {
-        await startDiskMonitor(this.volumeSelectEl.value, this);
-      }
-      this.lastDryRunReport = report.dry_run ? report : null;
-      this.setReclaimableTotal(
-        report.dry_run ? report.total_bytes_targeted : 0
-      );
-      this.mapUpdateHandler?.(execute && report.total_bytes_freed > 0);
-      this.renderCleanReport(report);
-      this.settingsDrawerEl.hidden = true;
-      this.drawerEl.hidden = false;
-      this.confirmCleanPanelEl.hidden = true;
-
-      if (report.dry_run) {
-        this.setStatus(
-          `Dry-Run: ${report.total_matched_files.toLocaleString("en-US")} files (${formatBytesHuman(report.total_bytes_targeted)}) ready`,
-          true
-        );
-      } else {
-        this.setStatus(
-          `Cleaned ${formatBytesHuman(report.total_bytes_freed)} (${report.total_skipped_locked} locked/process guarded, ` +
-            `${report.total_failed} failed, ${report.total_identity_mismatches} identity rejected)`,
-          true
-        );
-      }
-      if (!report.dry_run) {
-        void this.refreshVolumeHealth();
-      }
-      if (report.audit_log_path.startsWith("audit_log_skipped")) {
-        this.setStatus(
-          `Cleaner finished, but SQLite audit logging failed: ${report.audit_log_path}`,
-          false
-        );
-      }
+      await this.applyCleanReport(report, true);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.setStatus(`Cleaner Error: ${message}`, false);
@@ -1797,12 +1853,41 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
   }
 
-  public setSearchFocusHandler(handler: (nodeIndex: number) => Promise<void>): void {
-    this.searchFocusHandler = handler;
+  private async applyCleanReport(report: CleanReport, execute: boolean): Promise<void> {
+    this.lastDryRunReport = report.dry_run && report.plan_token ? report : null;
+    this.setReclaimableTotal(report.dry_run ? report.total_bytes_targeted : 0);
+    this.mapUpdateHandler?.(execute && report.total_bytes_freed > 0);
+    if (execute) {
+      void startDiskMonitor(this.volumeSelectEl.value, this);
+    }
+    this.renderCleanReport(report);
+    this.settingsDrawerEl.hidden = true;
+    this.drawerEl.hidden = false;
+    this.confirmCleanPanelEl.hidden = true;
+    this.refreshVisibleScanDiff();
+
+    if (report.dry_run) {
+      this.setStatus(
+        `Dry-Run: ${report.total_matched_files.toLocaleString("en-US")} files (${formatBytesHuman(report.total_bytes_targeted)}) ready`,
+        true
+      );
+    } else {
+      this.setStatus(
+        `Cleaned ${formatBytesHuman(report.total_bytes_freed)} (${report.total_skipped_locked} locked/process guarded, ` +
+          `${report.total_failed} failed, ${report.total_identity_mismatches} identity rejected)`,
+        true
+      );
+    }
+    if (report.audit_log_path.startsWith("audit_log_skipped")) {
+      this.setStatus(
+        `Cleaner finished, but SQLite audit logging failed: ${report.audit_log_path}`,
+        false
+      );
+    }
   }
 
-  public isScanBaselineReady(): boolean {
-    return this.scanBaselineReady;
+  public setSearchFocusHandler(handler: (hit: SearchHit) => Promise<void>): void {
+    this.searchFocusHandler = handler;
   }
 
   private scheduleSearch(): void {
@@ -1826,6 +1911,11 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       return;
     }
     const token = ++this.searchRequestToken;
+    if (this.searchBusy) {
+      this.pendingSearchQuery = query;
+      return;
+    }
+    this.searchBusy = true;
     try {
       const report = await invoke<SearchReport>("search_volume_index", { query, limit: 40 });
       if (token !== this.searchRequestToken) {
@@ -1838,6 +1928,13 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       }
       this.clearSearchResults();
       this.setStatus(`Index search unavailable: ${String(error)}`, false);
+    } finally {
+      this.searchBusy = false;
+      const nextQuery = this.pendingSearchQuery;
+      this.pendingSearchQuery = null;
+      if (nextQuery !== null) {
+        void this.runSearch(nextQuery);
+      }
     }
   }
 
@@ -1888,11 +1985,12 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     this.closeSearchResults();
     this.searchInputEl.value = hit.name;
-    await this.searchFocusHandler?.(hit.nodeIndex);
+    await this.searchFocusHandler?.(hit);
   }
 
   private clearSearchResults(): void {
     this.searchRequestToken += 1;
+    this.pendingSearchQuery = null;
     this.searchHits = [];
     this.searchActiveIndex = -1;
     this.searchResultsEl.hidden = true;
@@ -1918,22 +2016,44 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     });
   }
 
+  private refreshVisibleScanDiff(): void {
+    if (this.scanDiffPanelEl.open && !this.drawerEl.hidden) {
+      void this.refreshScanDiff();
+    }
+  }
+
   public async refreshScanDiff(): Promise<void> {
     if (!("__TAURI_INTERNALS__" in window)) {
       return;
     }
+    if (this.scanDiffBusy) {
+      this.scanDiffPending = true;
+      return;
+    }
+    const selection = this.indexSelectionRevision;
+    this.scanDiffBusy = true;
     this.refreshDiffBtnEl.disabled = true;
     try {
       const diff = await invoke<ScanDiff | null>("get_scan_diff");
-      this.renderScanDiff(diff);
+      if (selection === this.indexSelectionRevision) {
+        this.renderScanDiff(diff);
+      }
     } catch (error) {
+      if (selection !== this.indexSelectionRevision) {
+        return;
+      }
       const message = document.createElement("p");
       message.className = "diff-empty";
       message.textContent = `Scan comparison unavailable: ${String(error)}`;
       this.scanDiffMetricsEl.replaceChildren();
       this.scanDiffListEl.replaceChildren(message);
     } finally {
+      this.scanDiffBusy = false;
       this.refreshDiffBtnEl.disabled = false;
+      if (this.scanDiffPending) {
+        this.scanDiffPending = false;
+        this.refreshVisibleScanDiff();
+      }
     }
   }
 
@@ -2031,6 +2151,9 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
   }
 
   public applyIncrementalReport(report: IncrementalSyncReport): void {
+    if (!this.scanBaselineReady || report.volume.toUpperCase() !== this.currentVolume().toUpperCase()) {
+      return;
+    }
     if (report.requiresFullRescan) {
       this.scanBaselineReady = false;
       this.fullRescanRequired = true;
@@ -2041,18 +2164,23 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     if (!report.applied) {
       return;
     }
-    const changed = report.created + report.deleted + report.renamed + report.resized;
-    if (changed === 0) {
-      return;
+    const changed = report.created + report.deleted + report.renamed + report.resized + report.updated;
+    if (changed > 0) {
+      this.setStatus(
+        `USN Journal: ${changed.toLocaleString("en-US")} index changes ` +
+          `(${report.created} created, ${report.deleted} deleted, ${report.renamed} renamed, ` +
+          `${report.resized} resized, ${report.updated} metadata updates)`,
+        true
+      );
     }
-    this.setStatus(
-      `USN Journal: ${changed.toLocaleString("en-US")} index changes ` +
-        `(${report.created} created, ${report.deleted} deleted, ${report.renamed} renamed, ` +
-        `${report.resized} resized)`,
-      true
-    );
-    this.mapUpdateHandler?.(false);
-    void this.refreshScanDiff();
+    if (report.returnedToRoot) {
+      this.rootPathHandler?.(this.currentVolume());
+    }
+    if (report.layoutChanged) {
+      this.pendingMapNotificationChanges += changed;
+      this.mapUpdateHandler?.(false);
+    }
+    this.refreshVisibleScanDiff();
   }
 
   private renderMetricCells(container: HTMLElement, cells: Array<[string, string]>): void {
@@ -2491,6 +2619,8 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       minAgeDays: null,
     };
     await invoke<RuleOverride>("save_cleaner_rule_override", { entry });
+    this.lastDryRunReport = null;
+    this.confirmCleanPanelEl.hidden = true;
   }
 
   private async scanSettingsRules(): Promise<void> {
@@ -2506,14 +2636,14 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       this.setStatus("Select at least one item to scan.", false);
       return;
     }
+    this.lastDryRunReport = null;
+    this.confirmCleanPanelEl.hidden = true;
     this.setBusyState(true);
     this.setStatus("Scanning the selected cleaner locations (Dry-Run)...", true);
     try {
-      const report = await invoke<CleanReport>("preview_or_clean", {
+      const report = await invoke<CleanReport>("preview_clean", {
         options: {
-          execute: false,
           rule_ids: selected,
-          schedule_locked_on_reboot: false,
         },
       });
       this.settingsScanStats = new Map(report.rules.map((rule) => [rule.rule_id, rule]));
@@ -2536,6 +2666,8 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     try {
       const removed = await invoke<number>("reset_cleaner_rule_override", { ruleId });
+      this.lastDryRunReport = null;
+      this.confirmCleanPanelEl.hidden = true;
       this.setStatus(
         removed > 0
           ? `Reset ${removed} rule override${removed === 1 ? "" : "s"}.`
@@ -2707,6 +2839,9 @@ async function startDiskMonitor(volume: string, hud: HudController): Promise<voi
 }
 
 function bootstrap(): void {
+  const versionBadge = document.getElementById("version-badge");
+  if (versionBadge) versionBadge.textContent = `Version ${appVersion.split(".").slice(0, 2).join(".")}`;
+  document.title = `CoreClean v${appVersion}`;
   document.addEventListener("contextmenu", (event) => {
     event.preventDefault();
   });
@@ -2788,9 +2923,12 @@ function bootstrap(): void {
     }
   );
 
-  hud.setSearchFocusHandler(async (nodeIndex) => {
+  hud.setSearchFocusHandler(async (hit) => {
     try {
-      const focus = await invoke<SearchFocusResult>("focus_search_result", { nodeIndex });
+      const focus = await invoke<SearchFocusResult>("focus_search_result", {
+        nodeIndex: hit.nodeIndex,
+        expectedPath: hit.path,
+      });
       renderer.requestFocusNode(focus.nodeIndex);
       renderer.refreshGpuNodes();
       hud.setStatus(`Focused ${focus.path}`, true);
@@ -2801,7 +2939,6 @@ function bootstrap(): void {
 
   renderer.start();
   void hydrateVolumes(hud);
-  void hud.refreshVolumeHealth();
   const titlebar = document.querySelector<HTMLElement>(".titlebar");
   if (titlebar) {
     const syncTitlebarHeight = (): void => {
@@ -2815,7 +2952,6 @@ function bootstrap(): void {
     syncTitlebarHeight();
   }
   let telemetryPollBusy = false;
-  let healthPollTick = 0;
   const telemetryPollId = window.setInterval(async () => {
     if (telemetryPollBusy || !("__TAURI_INTERNALS__" in window)) {
       return;
@@ -2824,10 +2960,6 @@ function bootstrap(): void {
     try {
       const telemetry = await invoke<DiskTelemetry>("get_disk_telemetry");
       hud.updateDiskTelemetry(telemetry);
-      healthPollTick += 1;
-      if (healthPollTick % 4 === 0) {
-        void hud.refreshVolumeHealth();
-      }
     } catch (error) {
       console.warn("Live disk telemetry request failed:", error);
     } finally {
@@ -2835,25 +2967,26 @@ function bootstrap(): void {
     }
   }, 1500);
 
-  let incrementalBusy = false;
-  const incrementalPollId = window.setInterval(() => {
-    if (incrementalBusy || !("__TAURI_INTERNALS__" in window) || !hud.isScanBaselineReady()) {
-      return;
-    }
-    incrementalBusy = true;
-    void invoke<IncrementalSyncReport>("sync_index_incremental")
-      .then((report) => hud.applyIncrementalReport(report))
-      .catch((error: unknown) => console.warn("Incremental index sync failed:", error))
-      .finally(() => {
-        incrementalBusy = false;
-      });
-  }, 5000);
+  let stopIncrementalUpdates: (() => void) | undefined;
+  let disposed = false;
+  if ("__TAURI_INTERNALS__" in window) {
+    void listen<IncrementalSyncReport>("incremental-index-update", ({ payload }) => {
+      if (!disposed) hud.applyIncrementalReport(payload);
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        stopIncrementalUpdates = unlisten;
+      }
+    }).catch((error: unknown) => console.warn("Live index event listener failed:", error));
+  }
 
   window.addEventListener("beforeunload", () => {
     hud.dispose();
     renderer.dispose();
     window.clearInterval(telemetryPollId);
-    window.clearInterval(incrementalPollId);
+    disposed = true;
+    stopIncrementalUpdates?.();
   });
 }
 

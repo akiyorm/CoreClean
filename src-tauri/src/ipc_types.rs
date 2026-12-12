@@ -1,9 +1,9 @@
 use bytemuck::{Pod, Zeroable};
 
-/// Locked application identity and version constants.
+/// Application identity and Cargo package version.
 pub const APP_NAME: &str = "CoreClean";
-pub const APP_VERSION: &str = "1.0.0";
-pub const APP_TITLE: &str = "CoreClean v1.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_TITLE: &str = concat!("CoreClean v", env!("CARGO_PKG_VERSION"));
 
 /// Binary IPC node layout shared between the Rust backend and the WebGL2 instanced renderer.
 ///
@@ -41,6 +41,80 @@ pub fn gpu_nodes_as_bytes(nodes: &[GpuNode]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_config_versions_match_cargo() {
+        for (name, source) in [
+            ("package.json", include_str!("../../package.json")),
+            ("tauri.conf.json", include_str!("../tauri.conf.json")),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(source).unwrap();
+            assert_eq!(config["version"].as_str(), Some(APP_VERSION), "{name}");
+        }
+        let lock: serde_json::Value = serde_json::from_str(include_str!("../../package-lock.json")).unwrap();
+        assert_eq!(lock["version"].as_str(), Some(APP_VERSION));
+        assert_eq!(lock["packages"][""]["version"].as_str(), Some(APP_VERSION));
+    }
+
+    #[cfg(windows)]
+    fn windows_package_version() -> String {
+        format!(
+            "{}.{}.{}.0",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH")
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_windows_manifest_matches_the_package_version() {
+        let manifest = include_str!(concat!(env!("OUT_DIR"), "/CoreClean.exe.manifest"));
+        let identity = manifest.split_once("<assemblyIdentity").unwrap().1;
+        let identity = identity.split_once("/>").unwrap().0;
+        assert!(identity.contains(&format!("version=\"{}\"", windows_package_version())));
+        assert!(identity.contains("name=\"CoreClean\""));
+        assert!(manifest.contains(&format!("<description>{APP_TITLE} ")));
+        assert!(manifest.contains("requestedExecutionLevel level=\"asInvoker\""));
+        assert!(!manifest.contains("@WINDOWS_VERSION@"));
+        assert!(!manifest.contains("@APP_VERSION@"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inno_definitions_match_cargo_and_feed_installer_metadata() {
+        use std::{os::windows::process::CommandExt, path::Path, process::Command};
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("windows/build-inno.ps1");
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script)
+            .arg("-VersionDefinitionsOnly")
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("Read Inno version definitions without invoking the installer compiler");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let definitions = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            definitions.lines().collect::<Vec<_>>(),
+            [
+                format!("/DAppVersion={APP_VERSION}"),
+                format!("/DAppWindowsVersion={}", windows_package_version()),
+            ]
+        );
+
+        let setup = include_str!("../windows/CoreClean.iss");
+        for directive in [
+            "AppVersion={#AppVersion}",
+            "OutputBaseFilename=CoreClean_{#AppVersion}_v9_VoiceStyle-setup",
+            "VersionInfoVersion={#AppWindowsVersion}",
+            "VersionInfoProductVersion={#AppWindowsVersion}",
+            "VersionInfoTextVersion={#AppVersion}",
+            "VersionInfoProductTextVersion={#AppVersion}",
+        ] {
+            assert!(setup.lines().any(|line| line == directive), "{directive}");
+        }
+    }
 
     #[test]
     fn gpu_node_size_and_alignment_are_locked() {

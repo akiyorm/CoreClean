@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CoreClean v1.0.0</title>
+    <title>CoreClean</title>
   </head>
   <body>
     <div id="app">
@@ -23,7 +23,7 @@
           <div class="titlebar-brand" data-tauri-drag-region>
             <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
             <span class="brand-title" data-tauri-drag-region>CoreClean</span>
-            <span class="version-badge" data-tauri-drag-region>core1.0_.v8.26dc4-1537</span>
+            <span id="version-badge" class="version-badge" data-tauri-drag-region></span>
           </div>
 
           <div class="titlebar-scan-controls">
@@ -84,8 +84,11 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 8.2 4.6v9.2L12 21.2l-8.2-4.6V7.4L12 2.8Z"/><path d="m3.8 7.4 8.2 4.7 8.2-4.7M12 12.1v9.1"/></svg>
             </button>
             <span id="orbit-hint" class="orbit-hint" role="status" aria-live="polite" aria-hidden="true" hidden>Orbit / Tilt View</span>
+            <button id="btn-volume-health" type="button" class="titlebar-icon-button" title="Volume Health" aria-label="Volume Health" aria-haspopup="dialog" aria-controls="volume-health-dialog">
+              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.8" y="3.8" width="16.4" height="16.4" rx="3"/><path d="M6.5 12h2.7l1.8-3.6 2.2 7.2 1.8-3.6h2.5"/></svg>
+            </button>
             <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open cleaner settings" aria-label="Cleaner settings">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.5 1.2-1.5 2.6-1.8-.7a8.5 8.5 0 0 1-1.6.9l-.3 1.9h-3l-.3-1.9a8.5 8.5 0 0 1-1.6-.9l-1.8.7-1.5-2.6 1.5-1.2a8.5 8.5 0 0 1 0-1.9l-1.5-1.2 1.5-2.6 1.8.7a8.5 8.5 0 0 1 1.6-.9l.3-1.9h3l.3 1.9a8.5 8.5 0 0 1 1.6.9l1.8-.7 1.5 2.6-1.5 1.2a8.5 8.5 0 0 1 0 1.8Z"/></svg>
+              <svg width="18" height="18" viewBox="1 1 22 22" aria-hidden="true"><circle cx="12" cy="12" r="3.5"/><path d="M10 3h4l.55 2.5 1.55.9 2.45-.78 2 3.46-1.9 1.72v2.4l1.9 1.72-2 3.46-2.45-.78-1.55.9L14 21h-4l-.55-2.5-1.55-.9-2.45.78-2-3.46 1.9-1.72v-2.4l-1.9-1.72 2-3.46 2.45.78 1.55-.9Z"/></svg>
             </button>
             <div class="window-controls" role="group" aria-label="Window controls">
               <button id="btn-window-minimize" type="button" title="Minimize" aria-label="Minimize window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
@@ -95,13 +98,11 @@
           </div>
         </header>
 
+        <div class="side-rail-trigger" aria-hidden="true"></div>
         <aside class="side-rail" aria-label="Map navigation, category filters, and disk telemetry">
-          <nav class="map-navigation" aria-label="Current folder">
-            <button id="btn-up-folder" type="button" class="hud-btn rail-up-button" disabled>
-              Up / Back
-            </button>
-            <div id="folder-breadcrumbs" class="folder-breadcrumbs rail-breadcrumbs"></div>
-          </nav>
+          <button id="btn-up-folder" type="button" class="hud-btn rail-up-button" disabled>
+            Up / Back
+          </button>
 
           <div class="rail-group">
             <span class="rail-label">Categories</span>
@@ -141,11 +142,6 @@
                 <span id="disk-capacity-fill"></span>
               </div>
             </div>
-            <details id="volume-health-panel" class="volume-health">
-              <summary>Volume Health</summary>
-              <div id="volume-health-metrics" class="health-metrics"></div>
-              <span id="volume-health-detail" class="health-detail"></span>
-            </details>
             <div class="hud-status-wrap" aria-live="polite">
               <span id="status-dot" class="status-dot status-ready" aria-hidden="true"></span>
               <span id="hud-status" class="hud-status-text">Ready — Standby</span>
@@ -154,49 +150,53 @@
         </aside>
       </div>
 
-      <div class="map-legend" aria-label="Map legend">
-        <span class="legend-item"><i class="legend-swatch legend-system"></i>System</span>
-        <span class="legend-item"><i class="legend-swatch legend-apps"></i>Applications</span>
-        <span class="legend-item"><i class="legend-swatch legend-user"></i>User Data</span>
-        <span class="legend-item"><i class="legend-swatch legend-media"></i>Media</span>
-        <button id="btn-highlight-junk" type="button" class="highlight-toggle" aria-pressed="true" hidden>
-          Highlight Junk
-        </button>
-        <span id="reclaimable-total" class="reclaimable-total" hidden>Reclaimable: Run Preview</span>
-        <span id="layout-status" class="layout-status" title="Layout memory budget and simplification state" hidden></span>
-      </div>
+      <div class="workspace-footer">
+        <div class="map-legend" aria-label="Map legend">
+          <span class="legend-item"><i class="legend-swatch legend-system"></i>System</span>
+          <span class="legend-item"><i class="legend-swatch legend-apps"></i>Applications</span>
+          <span class="legend-item"><i class="legend-swatch legend-user"></i>User Data</span>
+          <span class="legend-item"><i class="legend-swatch legend-media"></i>Media</span>
+          <button id="btn-highlight-junk" type="button" class="highlight-toggle" aria-pressed="true" hidden>
+            Highlight Junk
+          </button>
+          <span id="reclaimable-total" class="reclaimable-total" hidden>Reclaimable: Run Preview</span>
+          <span id="layout-status" class="layout-status" title="Layout memory budget and simplification state" hidden></span>
+        </div>
 
-      <div class="right-dock">
-        <aside id="selected-node-card" class="selected-node-card" role="status" aria-live="polite" hidden>
-          <strong id="selected-node-title" class="selected-node-title">Selected node</strong>
-          <span id="selected-node-path" class="selected-node-path"></span>
-          <span id="selected-node-details" class="selected-node-details"></span>
-          <div class="inspector-actions">
-            <button id="btn-open-folder" type="button" class="hud-btn">Open Folder</button>
-            <button id="btn-open-explorer" type="button" class="hud-btn">Open in Explorer</button>
-            <button id="btn-preview-clean" type="button" class="hud-btn hud-btn-primary">
-              Preview Clean
-            </button>
-          </div>
-        </aside>
+        <nav id="folder-breadcrumbs" class="folder-breadcrumbs" aria-label="Current folder"></nav>
 
-        <div id="toast-stack" class="toast-stack" role="status" aria-live="polite">
-          <div id="scan-summary-toast" class="toast toast-scan" hidden>
-            <span class="toast-mark toast-mark-scan" aria-hidden="true"></span>
-            <div class="toast-copy">
-              <strong class="toast-title">Scan complete</strong>
-              <span id="scan-summary-text" class="toast-text"></span>
+        <div class="right-dock">
+          <aside id="selected-node-card" class="selected-node-card" role="status" aria-live="polite" hidden>
+            <strong id="selected-node-title" class="selected-node-title">Selected node</strong>
+            <span id="selected-node-path" class="selected-node-path"></span>
+            <span id="selected-node-details" class="selected-node-details"></span>
+            <div class="inspector-actions">
+              <button id="btn-open-folder" type="button" class="hud-btn">Open Folder</button>
+              <button id="btn-open-explorer" type="button" class="hud-btn">Open in Explorer</button>
+              <button id="btn-preview-clean" type="button" class="hud-btn hud-btn-primary">
+                Preview Clean
+              </button>
             </div>
-          </div>
-          <div id="map-outdated-toast" class="toast toast-map" hidden>
-            <span class="toast-mark toast-mark-map" aria-hidden="true"></span>
-            <div class="toast-copy">
-              <strong id="map-toast-title" class="toast-title">Map refreshed</strong>
-              <span id="map-toast-text" class="toast-text"></span>
+          </aside>
+
+          <div id="toast-stack" class="toast-stack" role="status" aria-live="polite">
+            <div id="scan-summary-toast" class="toast toast-scan" hidden>
+              <span class="toast-mark toast-mark-scan" aria-hidden="true"></span>
+              <div class="toast-copy">
+                <strong class="toast-title">Scan complete</strong>
+                <span id="scan-summary-text" class="toast-text"></span>
+              </div>
             </div>
-            <button id="btn-map-toast-refresh" type="button" class="toast-action" hidden>
-              Rescan
-            </button>
+            <div id="map-outdated-toast" class="toast toast-map" hidden>
+              <span class="toast-mark toast-mark-map" aria-hidden="true"></span>
+              <div class="toast-copy">
+                <strong id="map-toast-title" class="toast-title">Map refreshed</strong>
+                <span id="map-toast-text" class="toast-text"></span>
+              </div>
+              <button id="btn-map-toast-refresh" type="button" class="toast-action" hidden>
+                Rescan
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -310,6 +310,15 @@
           </div>
         </div>
       </aside>
+
+      <dialog id="volume-health-dialog" class="clean-drawer settings-drawer volume-health-dialog" aria-labelledby="volume-health-title">
+        <div class="drawer-header">
+          <h2 id="volume-health-title" class="drawer-title">Volume Health</h2>
+          <button id="btn-volume-health-close" type="button" class="hud-btn" aria-label="Close Volume Health" autofocus>Close</button>
+        </div>
+        <div id="volume-health-metrics" class="drawer-metrics" hidden></div>
+        <div id="volume-health-detail" class="settings-summary settings-summary-line" role="status"></div>
+      </dialog>
 
       <aside id="settings-drawer" class="clean-drawer settings-drawer" hidden aria-label="Cleaner Settings">
         <div class="drawer-header">

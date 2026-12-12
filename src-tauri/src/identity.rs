@@ -10,13 +10,25 @@
 use std::fmt;
 use std::path::Path;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+use windows::core::{PCWSTR, PWSTR};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{
+    NtOpenFile, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
+use windows::Win32::Foundation::{
+    CloseHandle, RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+    UNICODE_STRING, WIN32_ERROR,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    GetVolumeInformationByHandleW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    SYNCHRONIZE,
+};
+
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::mft::VolumeIndex;
 
@@ -96,6 +108,7 @@ struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
+        // SAFETY: This wrapper owns a successfully opened handle and closes it once.
         unsafe {
             let _ = CloseHandle(self.0);
         }
@@ -145,10 +158,260 @@ pub fn capture_path_identity(path: &Path) -> Result<TargetIdentity, String> {
             path.display()
         )
     })?;
-    Ok(TargetIdentity::new(
+    Ok(file_information_identity(&information))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeletionKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeletionSnapshot {
+    pub(crate) identity: TargetIdentity,
+    pub(crate) resolved_path: String,
+    pub(crate) kind: DeletionKind,
+}
+
+#[derive(Debug)]
+pub(crate) enum DeletionError {
+    UnsafePath(String),
+    Changed(String),
+    Windows(windows::core::Error),
+}
+
+impl fmt::Display for DeletionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsafePath(reason) | Self::Changed(reason) => formatter.write_str(reason),
+            Self::Windows(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl From<windows::core::Error> for DeletionError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Windows(error)
+    }
+}
+
+fn direct_dos_path(path: &Path) -> Result<String, DeletionError> {
+    let path = path.to_str().ok_or_else(|| {
+        DeletionError::UnsafePath(String::from(
+            "The target path cannot be represented unambiguously.",
+        ))
+    })?;
+    let path = path.replace('/', "\\");
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let bytes = path.as_bytes();
+    if bytes.len() <= 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1..3] != *b":\\"
+        || path[3..].split('\\').any(|part| {
+            part.is_empty()
+                || part.ends_with(['.', ' '])
+                || part
+                    .chars()
+                    .any(|character| character.is_control() || ":*?\"<>|".contains(character))
+        })
+    {
+        return Err(DeletionError::UnsafePath(String::from(
+            "Deletion requires an unambiguous absolute path on a local drive.",
+        )));
+    }
+    Ok(path.to_owned())
+}
+
+fn open_deletion_entry(path: &str, delete: bool) -> Result<OwnedHandle, DeletionError> {
+    let root_path = format!(r"\\?\{}", &path[..3]);
+    let wide_root: Vec<u16> = root_path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: The validated drive root is NUL-terminated and the returned handle is owned here.
+    let root = OwnedHandle(unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide_root.as_ptr()),
+            ACCESS_FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }?);
+    let resolved_root = handle_final_name(&root, 16)?;
+    if !resolved_root
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case(root_path.trim_end_matches('\\'))
+    {
+        return Err(DeletionError::UnsafePath(String::from(
+            "The drive root resolved to an alias.",
+        )));
+    }
+    // Drive letters are object-manager aliases. Open relative to the verified root so
+    // OBJ_DONT_REPARSE can reject every filesystem reparse point along the target path.
+    let mut wide: Vec<u16> = path[3..].encode_utf16().collect();
+    let length = u16::try_from(wide.len() * size_of::<u16>())
+        .map_err(|_| DeletionError::UnsafePath(String::from("The target path is too long.")))?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(wide.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: root.0,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let access = ACCESS_FILE_READ_ATTRIBUTES | SYNCHRONIZE.0 | if delete { DELETE.0 } else { 0 };
+    let share = FILE_SHARE_READ
+        | FILE_SHARE_WRITE
+        | if delete {
+            Default::default()
+        } else {
+            FILE_SHARE_DELETE
+        };
+    // SAFETY: The counted UTF-16 name and its object attributes live until the synchronous
+    // open returns. Windows initializes the writable handle and I/O status block.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut io_status,
+            share.0,
+            (FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).0,
+        )
+    };
+    if !status.is_ok() {
+        // SAFETY: NTSTATUS is the value returned by the immediately preceding native open.
+        let error = unsafe { RtlNtStatusToDosError(status) };
+        return Err(DeletionError::Windows(
+            WIN32_ERROR(error).to_hresult().into(),
+        ));
+    }
+    if handle.is_invalid() {
+        return Err(DeletionError::UnsafePath(String::from(
+            "The target open returned an invalid handle.",
+        )));
+    }
+    Ok(OwnedHandle(handle))
+}
+
+fn describe_deletion_entry(
+    handle: &OwnedHandle,
+    path: &str,
+) -> Result<DeletionSnapshot, DeletionError> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The owned handle is live and the output points to a correctly sized struct.
+    unsafe { GetFileInformationByHandle(handle.0, &mut information) }?;
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(DeletionError::UnsafePath(String::from(
+            "Reparse points cannot be deleted by a cleanup plan.",
+        )));
+    }
+    let mut filesystem = [0u16; 32];
+    // SAFETY: The live handle and filesystem name buffer remain valid for the entire call.
+    unsafe {
+        GetVolumeInformationByHandleW(handle.0, None, None, None, None, Some(&mut filesystem))
+    }?;
+    if !filesystem.starts_with(&[b'N' as u16, b'T' as u16, b'F' as u16, b'S' as u16, 0]) {
+        return Err(DeletionError::UnsafePath(String::from(
+            "The target is outside an NTFS volume.",
+        )));
+    }
+
+    let resolved = handle_final_name(handle, path.encode_utf16().count() + 8)?;
+    let resolved_path = direct_dos_path(Path::new(&resolved))?;
+    if !resolved_path.eq_ignore_ascii_case(path) {
+        return Err(DeletionError::Changed(String::from(
+            "The target resolved to a different path.",
+        )));
+    }
+    Ok(DeletionSnapshot {
+        identity: file_information_identity(&information),
+        resolved_path,
+        kind: if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            DeletionKind::Directory
+        } else {
+            DeletionKind::File
+        },
+    })
+}
+
+fn handle_final_name(handle: &OwnedHandle, capacity: usize) -> Result<String, DeletionError> {
+    let mut buffer = vec![0u16; capacity];
+    // SAFETY: Windows receives a live handle and a writable UTF-16 slice with its length.
+    // Leaving the volume flags at their default requests a DOS drive letter.
+    let length =
+        unsafe { GetFinalPathNameByHandleW(handle.0, &mut buffer, FILE_NAME_NORMALIZED) } as usize;
+    if length == 0 {
+        return Err(windows::core::Error::from_thread().into());
+    }
+    buffer
+        .get(..length)
+        .filter(|_| length < buffer.len())
+        .and_then(|name| String::from_utf16(name).ok())
+        .ok_or_else(|| {
+            DeletionError::UnsafePath(String::from("The resolved target path is ambiguous."))
+        })
+}
+
+pub(crate) fn preview_deletion_entry(path: &Path) -> Result<DeletionSnapshot, DeletionError> {
+    let path = direct_dos_path(path)?;
+    let handle = open_deletion_entry(&path, false)?;
+    describe_deletion_entry(&handle, &path)
+}
+
+/// Owns the exact delete-capable handle that was validated against the preview.
+pub(crate) struct VerifiedDeletion(OwnedHandle);
+
+impl VerifiedDeletion {
+    pub(crate) fn open(
+        path: &Path,
+        expected: &DeletionSnapshot,
+        is_safelisted: impl FnOnce(&str) -> bool,
+    ) -> Result<Self, DeletionError> {
+        let path = direct_dos_path(path)?;
+        let handle = open_deletion_entry(&path, true)?;
+        let live = describe_deletion_entry(&handle, &path)?;
+        if is_safelisted(&live.resolved_path) {
+            return Err(DeletionError::UnsafePath(String::from(
+                "The resolved target is safelisted.",
+            )));
+        }
+        if &live != expected {
+            return Err(DeletionError::Changed(format!(
+                "The target identity, type, or path changed (preview {}; live {}).",
+                expected.identity, live.identity
+            )));
+        }
+        Ok(Self(handle))
+    }
+
+    pub(crate) fn delete(self) -> Result<(), windows::core::Error> {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: This is the same live, verified handle opened with DELETE access. The input
+        // points to a complete FILE_DISPOSITION_INFO for the requested information class.
+        unsafe {
+            SetFileInformationByHandle(
+                self.0 .0,
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+    }
+}
+
+fn file_information_identity(information: &BY_HANDLE_FILE_INFORMATION) -> TargetIdentity {
+    TargetIdentity::new(
         information.dwVolumeSerialNumber,
         (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
-    ))
+    )
 }
 
 /// Reads the volume serial number that owns `root` (for example `C:\`).

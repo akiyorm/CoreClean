@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="1.0.0.0"
+    version="@WINDOWS_VERSION@"
     processorArchitecture="*"
     name="CoreClean"
     type="win32"
   />
-  <description>CoreClean v1.0.0 NTFS MFT Analyzer and Cleaner</description>
+  <description>CoreClean v@APP_VERSION@ NTFS MFT Analyzer and Cleaner</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity
@@ -22,7 +22,7 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

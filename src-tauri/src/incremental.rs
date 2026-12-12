@@ -4,10 +4,11 @@
 //! that must be replayed later. Subsequent syncs replay only the records created
 //! after that cursor, updating the contiguous arenas in place. Any condition that
 //! makes replay unsafe — a recreated journal, a cursor that fell behind
-//! `FirstUsn` (journal wrap), a changed volume identity, or a change flood — is
+//! `FirstUsn` (journal wrap), or a changed volume identity — is
 //! reported as [`UsnSyncOutcome::Stale`] so the caller performs an explicit full
 //! rescan instead of trusting a partial index.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use windows::core::PCWSTR;
@@ -18,8 +19,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::mft::{
-    aggregate_directory_sizes, FileNode, VolumeIndex, NODE_FLAG_DIR, NODE_FLAG_HIDDEN,
-    NODE_FLAG_IN_USE, NODE_FLAG_REPARSE, NODE_FLAG_SYSTEM, NTFS_ROOT_FRN,
+    FileNode, VolumeIndex, NODE_FLAG_DIR, NODE_FLAG_HIDDEN, NODE_FLAG_IN_USE, NODE_FLAG_JUNK,
+    NODE_FLAG_REPARSE, NODE_FLAG_SYSTEM, NTFS_ROOT_FRN,
 };
 
 /// `USN_REASON_DATA_OVERWRITE`
@@ -54,7 +55,7 @@ const USN_RECORD_MIN_BYTES: usize = 60;
 const USN_RECORD_V2_MAJOR_VERSION: u16 = 2;
 const NTFS_FILE_ID_RECORD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-/// Maximum number of replayed records before the index is considered too stale.
+/// Target size of one replay batch. Always keep an entire kernel buffer together.
 pub const MAX_INCREMENTAL_CHANGES: usize = 50_000;
 
 /// Raw `USN_JOURNAL_DATA_V0` payload of `FSCTL_QUERY_USN_JOURNAL`.
@@ -135,15 +136,24 @@ pub enum UsnSyncOutcome {
 }
 
 /// Counters returned after applying a replayed change set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ApplyStats {
     pub created: u64,
     pub deleted: u64,
     pub renamed: u64,
     pub resized: u64,
+    pub updated: u64,
     pub total_files: u64,
     pub total_dirs: u64,
     pub total_bytes: u64,
+    pub changed_nodes: Vec<AppliedNode>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AppliedNode {
+    pub record: usize,
+    pub previous: FileNode,
+    pub affects_layout: bool,
 }
 
 struct VolumeHandle(HANDLE);
@@ -335,6 +345,13 @@ pub fn read_changes(
 
     let mut cursor = baseline.next_usn;
     let mut changes: Vec<UsnChange> = Vec::new();
+    if cursor == journal.next_usn {
+        return UsnSyncOutcome::Applied {
+            next_usn: cursor,
+            changes,
+        };
+    }
+    let mut buffer = vec![0u8; USN_READ_CHUNK_BYTES];
     for _ in 0..MAX_READ_CHUNKS {
         if cursor >= journal.next_usn {
             break;
@@ -347,7 +364,6 @@ pub fn read_changes(
             bytes_to_wait_for: 0,
             journal_id: journal.journal_id,
         };
-        let mut buffer = vec![0u8; USN_READ_CHUNK_BYTES];
         let mut bytes_read = 0u32;
         let result = unsafe {
             DeviceIoControl(
@@ -379,17 +395,13 @@ pub fn read_changes(
             break;
         }
         changes.extend(decoded);
-        if changes.len() > MAX_INCREMENTAL_CHANGES {
-            return UsnSyncOutcome::Stale {
-                reason: format!(
-                    "More than {MAX_INCREMENTAL_CHANGES} journal records were recorded since the scan."
-                ),
-            };
-        }
         if next_cursor <= cursor {
             break;
         }
         cursor = next_cursor;
+        if changes.len() >= MAX_INCREMENTAL_CHANGES {
+            break;
+        }
     }
 
     UsnSyncOutcome::Applied {
@@ -415,20 +427,224 @@ fn flags_for_attributes(attributes: u32) -> u16 {
     flags
 }
 
-/// Applies replayed journal records to the contiguous arenas and re-aggregates sizes.
-pub fn apply_changes(index: &mut VolumeIndex, changes: &[UsnChange]) -> ApplyStats {
-    // Idle polls must not touch the arenas or re-aggregate the whole volume.
-    if changes.is_empty() {
-        return ApplyStats {
-            total_files: index.total_files,
-            total_dirs: index.total_dirs,
-            total_bytes: index.total_bytes,
-            ..ApplyStats::default()
-        };
+fn record_name(arena: &[u8], node: FileNode) -> &[u8] {
+    let start = node.name_offset as usize;
+    arena
+        .get(start..start + node.name_len as usize)
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    bytes: u64,
+    files: u32,
+    dirs: u32,
+}
+
+impl Totals {
+    fn add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            bytes: self.bytes.checked_add(other.bytes)?,
+            files: self.files.checked_add(other.files)?,
+            dirs: self.dirs.checked_add(other.dirs)?,
+        })
     }
 
+    fn subtract(self, other: Self) -> Option<Self> {
+        Some(Self {
+            bytes: self.bytes.checked_sub(other.bytes)?,
+            files: self.files.checked_sub(other.files)?,
+            dirs: self.dirs.checked_sub(other.dirs)?,
+        })
+    }
+
+    fn branch(self, node: FileNode) -> Option<Self> {
+        if !node.is_in_use() {
+            return Some(Self::default());
+        }
+        let mut branch = if node.is_dir() && !node.is_reparse() {
+            self
+        } else {
+            Self::default()
+        };
+        if node.is_dir() {
+            branch.dirs = branch.dirs.checked_add(1)?;
+        } else {
+            branch.files = 1;
+            branch.bytes = if node.is_reparse() { 0 } else { node.size };
+        }
+        Some(branch)
+    }
+}
+
+fn parent_edge(record: usize, node: FileNode, limit: usize) -> Option<usize> {
+    let parent = node.parent_frn as usize;
+    (node.is_in_use() && record != NTFS_ROOT_FRN as usize && parent != record && parent < limit)
+        .then_some(parent)
+}
+
+#[derive(Default)]
+struct BranchPatch {
+    old_walked: bool,
+    new_walked: bool,
+    children: Totals,
+    waiting: u32,
+}
+
+/// Direct-child totals for each MFT slot. Built once at scan or cache load, then
+/// maintained only for changed records and their previous and current ancestors.
+#[derive(Default)]
+pub struct TreeTotals {
+    children: Vec<Totals>,
+}
+
+impl TreeTotals {
+    pub fn new(index: &VolumeIndex) -> Result<Self, String> {
+        let limit = index.nodes.len();
+        let mut children = vec![Totals::default(); limit];
+        let mut waiting = vec![0u32; limit];
+        for (record, &node) in index.nodes.iter().enumerate() {
+            if let Some(parent) = parent_edge(record, node, limit) {
+                waiting[parent] += 1;
+            }
+        }
+        let mut ready: Vec<usize> = waiting
+            .iter()
+            .enumerate()
+            .filter_map(|(record, &count)| {
+                (count == 0 && index.nodes[record].is_in_use()).then_some(record)
+            })
+            .collect();
+        while let Some(record) = ready.pop() {
+            let node = index.nodes[record];
+            if let Some(parent) = parent_edge(record, node, limit) {
+                children[parent] = children[record]
+                    .branch(node)
+                    .and_then(|branch| children[parent].add(branch))
+                    .ok_or("NTFS directory totals overflowed.")?;
+                waiting[parent] -= 1;
+                if waiting[parent] == 0 {
+                    ready.push(parent);
+                }
+            }
+        }
+        Ok(Self { children })
+    }
+
+    fn update(
+        &mut self,
+        index: &mut VolumeIndex,
+        previous: &HashMap<usize, FileNode>,
+        changed: &[AppliedNode],
+    ) -> Option<()> {
+        let limit = self.children.len().max(index.nodes.len());
+        let old = |record: usize| {
+            previous
+                .get(&record)
+                .copied()
+                .or_else(|| index.nodes.get(record).copied())
+                .unwrap_or_default()
+        };
+        let new = |record: usize| index.nodes.get(record).copied().unwrap_or_default();
+        let mut patch = HashMap::<usize, BranchPatch>::new();
+        for change in changed {
+            for use_old in [true, false] {
+                let mut record = change.record;
+                loop {
+                    let entry = patch.entry(record).or_insert_with(|| BranchPatch {
+                        children: self.children.get(record).copied().unwrap_or_default(),
+                        ..BranchPatch::default()
+                    });
+                    let walked = if use_old {
+                        &mut entry.old_walked
+                    } else {
+                        &mut entry.new_walked
+                    };
+                    if std::mem::replace(walked, true) {
+                        break;
+                    }
+                    let node = if use_old { old(record) } else { new(record) };
+                    let Some(parent) = parent_edge(record, node, limit) else {
+                        break;
+                    };
+                    record = parent;
+                }
+            }
+        }
+
+        // Remove the old contributions of patched branches, leaving unchanged siblings in place.
+        let records: Vec<usize> = patch.keys().copied().collect();
+        for &record in &records {
+            let old_node = old(record);
+            if let Some(parent) = parent_edge(record, old_node, self.children.len()) {
+                let before = self
+                    .children
+                    .get(record)
+                    .copied()
+                    .unwrap_or_default()
+                    .branch(old_node)?;
+                let parent = patch.get_mut(&parent)?;
+                parent.children = parent.children.subtract(before)?;
+            }
+            if let Some(parent) = parent_edge(record, new(record), limit) {
+                patch.get_mut(&parent)?.waiting += 1;
+            }
+        }
+        let mut ready: Vec<usize> = records
+            .iter()
+            .copied()
+            .filter(|record| patch[record].waiting == 0)
+            .collect();
+        let mut processed = 0;
+        while let Some(record) = ready.pop() {
+            processed += 1;
+            let node = new(record);
+            if let Some(parent) = parent_edge(record, node, limit) {
+                let branch = patch[&record].children.branch(node)?;
+                let parent_patch = patch.get_mut(&parent)?;
+                parent_patch.children = parent_patch.children.add(branch)?;
+                parent_patch.waiting -= 1;
+                if parent_patch.waiting == 0 {
+                    ready.push(parent);
+                }
+            }
+        }
+        if processed != records.len() {
+            return None;
+        }
+
+        // Publish only after the complete affected subgraph has been validated.
+        self.children.resize(limit, Totals::default());
+        for (record, branch) in patch {
+            self.children[record] = branch.children;
+            if let Some(node) = index.nodes.get_mut(record).filter(|node| node.is_dir()) {
+                node.size = if node.is_reparse() {
+                    0
+                } else {
+                    branch.children.bytes
+                };
+            }
+        }
+        if let Some(root) = self.children.get(NTFS_ROOT_FRN as usize) {
+            index.total_bytes = root.bytes;
+            index.total_files = u64::from(root.files);
+            index.total_dirs = u64::from(root.dirs);
+        }
+        Some(())
+    }
+}
+
+/// Applies a journal batch and keeps the volume index and its ancestor totals in sync.
+pub fn apply_changes(
+    index: &mut VolumeIndex,
+    tree: &mut TreeTotals,
+    changes: &[UsnChange],
+) -> Result<ApplyStats, String> {
     let mut stats = ApplyStats::default();
-    let mut size_refresh: Vec<usize> = Vec::new();
+    let mut original = HashMap::new();
+    let mut size_refresh = Vec::new();
+    let original_node_count = index.nodes.len();
+    let original_arena_len = index.name_arena.len();
 
     for change in changes {
         let record_index = (change.frn & NTFS_FILE_ID_RECORD_MASK) as usize;
@@ -436,66 +652,92 @@ pub fn apply_changes(index: &mut VolumeIndex, changes: &[UsnChange]) -> ApplySta
             continue;
         }
         let sequence = ((change.frn >> 48) & 0xFFFF) as u16;
+        let old = index.nodes.get(record_index).copied().unwrap_or_default();
+        let same_file = old.is_in_use() && old.sequence == sequence;
 
         if change.reason & USN_REASON_FILE_DELETE != 0 {
-            if let Some(node) = index.nodes.get_mut(record_index) {
-                if node.is_in_use() {
-                    *node = FileNode::default();
-                    stats.deleted += 1;
-                }
+            if same_file {
+                original.entry(record_index).or_insert(old);
+                index.nodes[record_index] = FileNode::default();
             }
             continue;
         }
 
-        let structural = change.reason
-            & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME | USN_REASON_BASIC_INFO_CHANGE)
-            != 0;
+        let creating = change.reason & USN_REASON_FILE_CREATE != 0;
+        let structural = creating
+            || (change.reason & USN_REASON_RENAME_NEW_NAME != 0 && (!old.is_in_use() || same_file));
         if structural && !change.name.is_empty() {
+            let Ok(name_len) = u16::try_from(change.name.len()) else {
+                continue;
+            };
+            let parent_frn = (change.parent_frn & NTFS_FILE_ID_RECORD_MASK) as u32;
+            let same_name =
+                same_file && record_name(&index.name_arena, old) == change.name.as_bytes();
+            let mut flags = flags_for_attributes(change.attributes);
+            if same_name && parent_frn == old.parent_frn {
+                flags |= old.flags & NODE_FLAG_JUNK;
+            }
+            let name_offset = if same_name {
+                old.name_offset
+            } else {
+                let Ok(offset) = u32::try_from(index.name_arena.len()) else {
+                    continue;
+                };
+                index.name_arena.extend_from_slice(change.name.as_bytes());
+                offset
+            };
             if record_index >= index.nodes.len() {
                 index.nodes.resize(record_index + 1, FileNode::default());
             }
-            let existed = index.nodes[record_index].is_in_use();
-            let name_offset = u32::try_from(index.name_arena.len()).unwrap_or(u32::MAX);
-            index.name_arena.extend_from_slice(change.name.as_bytes());
-            let name_len =
-                u16::try_from(index.name_arena.len().saturating_sub(name_offset as usize))
-                    .unwrap_or(u16::MAX);
+            original.entry(record_index).or_insert(old);
             index.nodes[record_index] = FileNode {
-                size: 0,
-                parent_frn: (change.parent_frn & NTFS_FILE_ID_RECORD_MASK) as u32,
+                size: if same_file && (flags ^ old.flags) & (NODE_FLAG_DIR | NODE_FLAG_REPARSE) == 0
+                {
+                    old.size
+                } else {
+                    0
+                },
+                parent_frn,
                 name_offset,
                 name_len,
-                flags: flags_for_attributes(change.attributes),
+                flags,
                 sequence,
             };
-            if existed {
-                stats.renamed += 1;
-            } else {
-                stats.created += 1;
+            if !same_file || old.is_reparse() {
+                size_refresh.push((record_index, sequence));
             }
-            size_refresh.push(record_index);
-            continue;
+        } else if same_file && change.reason & USN_REASON_BASIC_INFO_CHANGE != 0 {
+            let visible_flags = NODE_FLAG_DIR | NODE_FLAG_REPARSE;
+            let flags = (old.flags & !visible_flags)
+                | (flags_for_attributes(change.attributes) & visible_flags);
+            if old.flags != flags {
+                original.entry(record_index).or_insert(old);
+                let node = &mut index.nodes[record_index];
+                node.flags = flags;
+                if !node.is_dir() && node.is_reparse() {
+                    node.size = 0;
+                } else if old.is_reparse() {
+                    size_refresh.push((record_index, sequence));
+                }
+            }
         }
 
-        if change.reason
-            & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION)
-            != 0
-            && index
-                .nodes
-                .get(record_index)
-                .is_some_and(|node| node.is_in_use())
+        if (same_file || structural)
+            && change.reason
+                & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION)
+                != 0
         {
-            size_refresh.push(record_index);
+            size_refresh.push((record_index, sequence));
         }
     }
 
     size_refresh.sort_unstable();
     size_refresh.dedup();
-    for record_index in size_refresh {
+    for (record_index, sequence) in size_refresh {
         let Some(node) = index.nodes.get(record_index).copied() else {
             continue;
         };
-        if !node.is_in_use() || node.is_dir() || node.is_reparse() {
+        if !node.is_in_use() || node.sequence != sequence || node.is_dir() || node.is_reparse() {
             continue;
         }
         let path = index.build_full_path(record_index);
@@ -503,26 +745,69 @@ pub fn apply_changes(index: &mut VolumeIndex, changes: &[UsnChange]) -> ApplySta
             continue;
         };
         if metadata.len() != node.size {
-            if let Some(target) = index.nodes.get_mut(record_index) {
-                target.size = metadata.len();
-            }
-            stats.resized += 1;
+            original.entry(record_index).or_insert(node);
+            index.nodes[record_index].size = metadata.len();
         }
     }
 
-    for node in &mut index.nodes {
-        if node.is_dir() {
-            node.size = 0;
+    for (&record, &old) in &original {
+        let new = index.nodes[record];
+        let old_in_use = old.is_in_use();
+        let new_in_use = new.is_in_use();
+        let replaced = old_in_use && new_in_use && old.sequence != new.sequence;
+        let moved = old.parent_frn != new.parent_frn;
+        let renamed = record_name(&index.name_arena, old) != record_name(&index.name_arena, new);
+        if old_in_use == new_in_use
+            && !replaced
+            && !moved
+            && !renamed
+            && old.flags == new.flags
+            && old.size == new.size
+        {
+            continue;
         }
+        if old_in_use && (!new_in_use || replaced) {
+            stats.deleted += 1;
+        }
+        if new_in_use && (!old_in_use || replaced) {
+            stats.created += 1;
+        }
+        if old_in_use && new_in_use && !replaced {
+            stats.renamed += u64::from(moved || renamed);
+            stats.resized += u64::from(!new.is_dir() && old.size != new.size);
+            stats.updated += u64::from(old.flags != new.flags);
+        }
+        stats.changed_nodes.push(AppliedNode {
+            record,
+            previous: old,
+            affects_layout: old_in_use != new_in_use
+                || replaced
+                || moved
+                || renamed
+                || old.size != new.size
+                || (old.flags ^ new.flags) & (NODE_FLAG_DIR | NODE_FLAG_REPARSE | NODE_FLAG_JUNK)
+                    != 0,
+        });
     }
-    let (total_files, total_dirs, total_bytes) = aggregate_directory_sizes(&mut index.nodes);
-    index.total_files = total_files;
-    index.total_dirs = total_dirs;
-    index.total_bytes = total_bytes;
-    stats.total_files = total_files;
-    stats.total_dirs = total_dirs;
-    stats.total_bytes = total_bytes;
-    stats
+
+    if !stats.changed_nodes.is_empty()
+        && tree
+            .update(index, &original, &stats.changed_nodes)
+            .is_none()
+    {
+        for (record, old) in original {
+            index.nodes[record] = old;
+        }
+        index.nodes.truncate(original_node_count);
+        index.name_arena.truncate(original_arena_len);
+        return Err(String::from(
+            "The USN batch could not be reconciled with the indexed directory tree.",
+        ));
+    }
+    stats.total_files = index.total_files;
+    stats.total_dirs = index.total_dirs;
+    stats.total_bytes = index.total_bytes;
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -631,8 +916,9 @@ mod tests {
     }
 
     #[test]
-    fn applying_records_creates_deletes_renames_and_reaggregates_sizes() {
+    fn applying_records_updates_totals_when_a_directory_branch_is_detached() {
         let mut index = empty_index();
+        let mut tree = TreeTotals::new(&index).expect("initialize ancestor totals");
         let changes = vec![
             UsnChange {
                 frn: (2u64 << 48) | 6,
@@ -649,7 +935,7 @@ mod tests {
                 name: String::from("produced.tmp"),
             },
         ];
-        let stats = apply_changes(&mut index, &changes);
+        let stats = apply_changes(&mut index, &mut tree, &changes).expect("apply journal records");
         assert_eq!(stats.created, 2);
         assert_eq!(stats.deleted, 0);
         assert!(index.nodes[6].is_in_use() && index.nodes[6].is_dir());
@@ -665,18 +951,21 @@ mod tests {
             attributes: FILE_ATTRIBUTE_DIRECTORY,
             name: String::from("Cache"),
         }];
-        let stats = apply_changes(&mut index, &deletion);
+        let stats = apply_changes(&mut index, &mut tree, &deletion).expect("apply journal records");
         assert_eq!(stats.deleted, 1);
         assert!(!index.nodes[6].is_in_use());
         assert_eq!(index.total_dirs, 0);
+        assert_eq!(index.total_files, 0);
         assert_eq!(index.total_bytes, 0);
     }
 
     #[test]
     fn renamed_entries_replace_the_previous_name_in_the_arena() {
         let mut index = empty_index();
+        let mut tree = TreeTotals::new(&index).expect("initialize ancestor totals");
         apply_changes(
             &mut index,
+            &mut tree,
             &[UsnChange {
                 frn: (1u64 << 48) | 9,
                 parent_frn: 5,
@@ -684,9 +973,11 @@ mod tests {
                 attributes: 0,
                 name: String::from("draft.tmp"),
             }],
-        );
+        )
+        .expect("apply journal records");
         let stats = apply_changes(
             &mut index,
+            &mut tree,
             &[
                 UsnChange {
                     frn: (1u64 << 48) | 9,
@@ -703,10 +994,95 @@ mod tests {
                     name: String::from("final.tmp"),
                 },
             ],
-        );
+        )
+        .expect("apply journal records");
         assert_eq!(stats.renamed, 1);
         assert_eq!(stats.created, 0);
         assert_eq!(index.node_name(9), "final.tmp");
+    }
+
+    #[test]
+    fn file_replay_updates_both_parent_chains_and_ignores_stale_deletes() {
+        let mut index = empty_index();
+        index.nodes.extend([
+            FileNode {
+                parent_frn: 5,
+                flags: NODE_FLAG_IN_USE | NODE_FLAG_DIR,
+                sequence: 1,
+                ..FileNode::default()
+            },
+            FileNode {
+                parent_frn: 5,
+                flags: NODE_FLAG_IN_USE | NODE_FLAG_DIR,
+                sequence: 1,
+                ..FileNode::default()
+            },
+            FileNode {
+                size: 512,
+                parent_frn: 6,
+                name_len: 5,
+                flags: NODE_FLAG_IN_USE,
+                sequence: 3,
+                ..FileNode::default()
+            },
+        ]);
+        index.name_arena.extend_from_slice(b"a.bin");
+        (index.total_files, index.total_dirs, index.total_bytes) =
+            crate::mft::aggregate_directory_sizes(&mut index.nodes);
+        let mut tree = TreeTotals::new(&index).expect("initialize ancestor totals");
+        let moved = UsnChange {
+            frn: (3u64 << 48) | 8,
+            parent_frn: 7,
+            reason: USN_REASON_RENAME_NEW_NAME,
+            attributes: 0,
+            name: String::from("a.bin"),
+        };
+        let stale_delete = UsnChange {
+            frn: (2u64 << 48) | 8,
+            reason: USN_REASON_FILE_DELETE,
+            ..moved.clone()
+        };
+        let stats = apply_changes(&mut index, &mut tree, &[moved.clone(), stale_delete])
+            .expect("apply journal records");
+        assert_eq!((stats.renamed, stats.deleted, stats.total_files), (1, 0, 1));
+        assert_eq!(index.nodes[6].size, 0);
+        assert_eq!(index.nodes[7].size, 512);
+        assert_eq!(index.total_bytes, 512);
+
+        let stats = apply_changes(
+            &mut index,
+            &mut tree,
+            &[UsnChange {
+                reason: USN_REASON_BASIC_INFO_CHANGE,
+                attributes: FILE_ATTRIBUTE_HIDDEN,
+                ..moved
+            }],
+        )
+        .expect("apply journal records");
+        assert_eq!((stats.renamed, stats.updated), (0, 0));
+        assert!(stats.changed_nodes.is_empty());
+        assert_eq!(stats.total_bytes, 512);
+        assert_eq!(index.name_arena, b"a.bin");
+
+        let stats = apply_changes(
+            &mut index,
+            &mut tree,
+            &[UsnChange {
+                frn: (1u64 << 48) | 7,
+                parent_frn: 6,
+                reason: USN_REASON_RENAME_NEW_NAME,
+                attributes: FILE_ATTRIBUTE_DIRECTORY,
+                name: String::from("moved-folder"),
+            }],
+        )
+        .expect("move a directory with its descendants");
+        assert_eq!(
+            (stats.renamed, stats.total_files, stats.total_dirs),
+            (1, 1, 2)
+        );
+        assert_eq!(index.nodes[6].size, 512);
+        assert_eq!(index.nodes[7].size, 512);
+        assert_eq!(index.total_bytes, 512);
     }
 
     #[test]
@@ -716,8 +1092,9 @@ mod tests {
         index.total_dirs = 3;
         index.total_bytes = 4_096;
         let before = index.nodes.clone();
+        let mut tree = TreeTotals::new(&index).expect("initialize ancestor totals");
 
-        let stats = apply_changes(&mut index, &[]);
+        let stats = apply_changes(&mut index, &mut tree, &[]).expect("apply journal records");
 
         assert_eq!(index.nodes, before);
         assert_eq!(stats.total_files, 7);

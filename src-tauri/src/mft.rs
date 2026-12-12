@@ -2,11 +2,14 @@
 //! and non-recursive bottom-up directory size aggregator.
 
 use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::time::Instant;
 
 use serde::Serialize;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -40,6 +43,10 @@ const FILE_ATTR_SYSTEM: u32 = 0x0000_0004;
 const FILE_ATTR_REPARSE_POINT: u32 = 0x0000_0400;
 
 const MFT_READ_CHUNK_BYTES: usize = 2 * 1024 * 1024; // 2 MiB sequential read buffer
+const ACCESS_DENIED_PREFIX: &str = "ACCESS_DENIED:";
+const MFT_PIPE_MAGIC: &[u8; 8] = b"CCMFT01\0";
+const MAX_STREAM_NODES: usize = 64_000_000;
+const MAX_STREAM_NAME_ARENA: usize = 512 * 1024 * 1024;
 
 /// Compact 24-byte node stored in a flat contiguous arena (`Vec<FileNode>`).
 ///
@@ -288,9 +295,15 @@ pub fn scan_ntfs_volume(volume_input: &str) -> Result<VolumeIndex, String> {
         )
     }
     .map_err(|err| {
-        format!(
-            "Failed to open raw NTFS device '{device_path}' (Administrator privileges required): {err}"
-        )
+        let code = err.code().0 as u32;
+        let access_denied_hresult = ERROR_ACCESS_DENIED.to_hresult().0 as u32;
+        if code == access_denied_hresult || code == ERROR_ACCESS_DENIED.0 {
+            format!(
+                "{ACCESS_DENIED_PREFIX} Failed to open raw NTFS device '{device_path}' (Administrator privileges required): {err}"
+            )
+        } else {
+            format!("Failed to open raw NTFS device '{device_path}': {err}")
+        }
     })?;
 
     if raw_handle == INVALID_HANDLE_VALUE || raw_handle.is_invalid() {
@@ -1041,6 +1054,166 @@ pub fn aggregate_directory_sizes(nodes: &mut [FileNode]) -> (u64, u64, u64) {
     (total_files, total_dirs, total_bytes)
 }
 
+/// Returns `true` when an MFT scan error was caused by Win32 access denial (`ERROR_ACCESS_DENIED`).
+#[must_use]
+pub fn is_access_denied_error(message: &str) -> bool {
+    message.starts_with(ACCESS_DENIED_PREFIX)
+        || message.contains("0x80070005")
+        || message.contains("Access is denied")
+}
+
+/// Encodes a [`VolumeIndex`] into a compact binary stream for isolated helper pipe transfer.
+pub fn write_volume_index_stream<W: Write>(
+    writer: &mut W,
+    index: &VolumeIndex,
+) -> Result<(), String> {
+    let map_err = |err: std::io::Error| format!("Failed to write MFT stream: {err}");
+    writer.write_all(MFT_PIPE_MAGIC).map_err(map_err)?;
+
+    let root_bytes = index.volume_root.as_bytes();
+    let root_len = u32::try_from(root_bytes.len())
+        .map_err(|_| String::from("Volume root exceeds stream header limit."))?;
+    writer.write_all(&root_len.to_le_bytes()).map_err(map_err)?;
+    writer.write_all(root_bytes).map_err(map_err)?;
+    writer
+        .write_all(&index.volume_serial.to_le_bytes())
+        .map_err(map_err)?;
+    writer
+        .write_all(&index.total_files.to_le_bytes())
+        .map_err(map_err)?;
+    writer
+        .write_all(&index.total_dirs.to_le_bytes())
+        .map_err(map_err)?;
+    writer
+        .write_all(&index.total_bytes.to_le_bytes())
+        .map_err(map_err)?;
+    writer
+        .write_all(&index.elapsed_ms.to_le_bytes())
+        .map_err(map_err)?;
+    writer
+        .write_all(&index.journal_id.to_le_bytes())
+        .map_err(map_err)?;
+    writer
+        .write_all(&index.journal_next_usn.to_le_bytes())
+        .map_err(map_err)?;
+
+    let node_count = u64::try_from(index.nodes.len())
+        .map_err(|_| String::from("Node count exceeds stream limit."))?;
+    writer.write_all(&node_count.to_le_bytes()).map_err(map_err)?;
+    let mut node_buf = [0u8; 22];
+    for node in &index.nodes {
+        node_buf[0..8].copy_from_slice(&node.size.to_le_bytes());
+        node_buf[8..12].copy_from_slice(&node.parent_frn.to_le_bytes());
+        node_buf[12..16].copy_from_slice(&node.name_offset.to_le_bytes());
+        node_buf[16..18].copy_from_slice(&node.name_len.to_le_bytes());
+        node_buf[18..20].copy_from_slice(&node.flags.to_le_bytes());
+        node_buf[20..22].copy_from_slice(&node.sequence.to_le_bytes());
+        writer.write_all(&node_buf).map_err(map_err)?;
+    }
+
+    let arena_len = u64::try_from(index.name_arena.len())
+        .map_err(|_| String::from("Name arena exceeds stream limit."))?;
+    writer.write_all(&arena_len.to_le_bytes()).map_err(map_err)?;
+    writer.write_all(&index.name_arena).map_err(map_err)?;
+    writer.flush().map_err(map_err)?;
+    Ok(())
+}
+
+/// Decodes a [`VolumeIndex`] produced by [`write_volume_index_stream`].
+pub fn read_volume_index_stream<R: Read>(reader: &mut R) -> Result<VolumeIndex, String> {
+    let map_err = |err: std::io::Error| format!("Failed to read MFT stream: {err}");
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic).map_err(map_err)?;
+    if &magic != MFT_PIPE_MAGIC {
+        return Err(String::from("Invalid MFT helper stream header."));
+    }
+
+    let read_u32 = |r: &mut R| -> Result<u32, String> {
+        let mut buf = [0u8; 4];
+        r.read_exact(&mut buf).map_err(map_err)?;
+        Ok(u32::from_le_bytes(buf))
+    };
+    let read_u64 = |r: &mut R| -> Result<u64, String> {
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf).map_err(map_err)?;
+        Ok(u64::from_le_bytes(buf))
+    };
+    let read_i64 = |r: &mut R| -> Result<i64, String> {
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf).map_err(map_err)?;
+        Ok(i64::from_le_bytes(buf))
+    };
+
+    let root_len = read_u32(reader)? as usize;
+    if root_len == 0 || root_len > 256 {
+        return Err(String::from("Invalid volume root length in MFT stream."));
+    }
+    let mut root_bytes = vec![0u8; root_len];
+    reader.read_exact(&mut root_bytes).map_err(map_err)?;
+    let volume_root = String::from_utf8(root_bytes)
+        .map_err(|_| String::from("MFT stream volume root is not valid UTF-8."))?;
+
+    let volume_serial = read_u32(reader)?;
+    let total_files = read_u64(reader)?;
+    let total_dirs = read_u64(reader)?;
+    let total_bytes = read_u64(reader)?;
+    let elapsed_ms = read_u64(reader)?;
+    let journal_id = read_u64(reader)?;
+    let journal_next_usn = read_i64(reader)?;
+
+    let node_count = usize::try_from(read_u64(reader)?)
+        .ok()
+        .filter(|&count| count <= MAX_STREAM_NODES)
+        .ok_or_else(|| String::from("MFT stream node count exceeds safety budget."))?;
+    let mut nodes = Vec::with_capacity(node_count);
+    let mut node_buf = [0u8; 22];
+    for _ in 0..node_count {
+        reader.read_exact(&mut node_buf).map_err(map_err)?;
+        nodes.push(FileNode {
+            size: u64::from_le_bytes([
+                node_buf[0],
+                node_buf[1],
+                node_buf[2],
+                node_buf[3],
+                node_buf[4],
+                node_buf[5],
+                node_buf[6],
+                node_buf[7],
+            ]),
+            parent_frn: u32::from_le_bytes([node_buf[8], node_buf[9], node_buf[10], node_buf[11]]),
+            name_offset: u32::from_le_bytes([
+                node_buf[12],
+                node_buf[13],
+                node_buf[14],
+                node_buf[15],
+            ]),
+            name_len: u16::from_le_bytes([node_buf[16], node_buf[17]]),
+            flags: u16::from_le_bytes([node_buf[18], node_buf[19]]),
+            sequence: u16::from_le_bytes([node_buf[20], node_buf[21]]),
+        });
+    }
+
+    let arena_len = usize::try_from(read_u64(reader)?)
+        .ok()
+        .filter(|&len| len <= MAX_STREAM_NAME_ARENA)
+        .ok_or_else(|| String::from("MFT stream name arena exceeds safety budget."))?;
+    let mut name_arena = vec![0u8; arena_len];
+    reader.read_exact(&mut name_arena).map_err(map_err)?;
+
+    Ok(VolumeIndex {
+        volume_root,
+        volume_serial,
+        nodes,
+        name_arena,
+        total_files,
+        total_dirs,
+        total_bytes,
+        elapsed_ms,
+        journal_id,
+        journal_next_usn,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,5 +1487,39 @@ mod tests {
                 crate::identity::TargetIdentity::compose_file_id(SYNTHETIC_SEQUENCE, 7)
             ))
         );
+    }
+
+    #[test]
+    fn volume_index_binary_stream_round_trips_for_elevated_helper() {
+        let mut nodes = vec![FileNode::default(); 8];
+        let mut arena = Vec::new();
+        let mut record = build_synthetic_mft_record(true, false, 5, 0, "pipe_test.bin", 1, Some(512));
+        parse_mft_record(&mut record, 7, &mut nodes, &mut arena);
+
+        let index = VolumeIndex {
+            volume_root: String::from("C:\\"),
+            volume_serial: 0xDEAD_BEEF,
+            nodes,
+            name_arena: arena,
+            total_files: 1,
+            total_dirs: 0,
+            total_bytes: 512,
+            elapsed_ms: 12,
+            journal_id: 99,
+            journal_next_usn: 4096,
+        };
+
+        let mut wire = Vec::new();
+        write_volume_index_stream(&mut wire, &index).expect("encode stream");
+        let decoded = read_volume_index_stream(&mut wire.as_slice()).expect("decode stream");
+
+        assert_eq!(decoded.volume_root, index.volume_root);
+        assert_eq!(decoded.volume_serial, index.volume_serial);
+        assert_eq!(decoded.total_files, index.total_files);
+        assert_eq!(decoded.total_bytes, index.total_bytes);
+        assert_eq!(decoded.journal_id, index.journal_id);
+        assert_eq!(decoded.journal_next_usn, index.journal_next_usn);
+        assert_eq!(decoded.nodes, index.nodes);
+        assert_eq!(decoded.name_arena, index.name_arena);
     }
 }

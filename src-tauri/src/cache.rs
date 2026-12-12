@@ -3,17 +3,25 @@
 //! A completed `$MFT` scan (or an incremental USN replay) persists its contiguous
 //! arenas, volume identity, and USN journal cursor in one compact binary file per
 //! volume. Startup validates the schema, the volume serial number, and the journal
-//! cursor before the cached index is trusted; anything stale is discarded so the
+//! cursor before the cached index is trusted; anything stale is a cache miss, so the
 //! caller falls back to a full raw MFT scan.
 
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 
 use crate::incremental::UsnJournalData;
 use crate::mft::{FileNode, VolumeIndex};
 
 /// Eight-byte file signature of a CoreClean scan cache.
 pub const SCAN_CACHE_MAGIC: &[u8; 8] = b"CCIDXC01";
+const COMPRESSED_CACHE_MAGIC: &[u8; 8] = b"CCIDXZ01";
+const MAX_DECOMPRESSED_BYTES: u64 =
+    MAX_CACHED_NODES * FILE_NODE_WIRE_BYTES as u64 + MAX_CACHED_ARENA_BYTES
+        + CACHE_HEADER_BYTES + u16::MAX as u64;
+const CACHE_HEADER_BYTES: u64 = 8 + 4 + 2 + 4 + 9 * 8;
+const MAX_CACHE_FILE_BYTES: u64 = MAX_DECOMPRESSED_BYTES + MAX_DECOMPRESSED_BYTES / 128 + 1024;
 
 /// Current cache schema version; a mismatch invalidates the whole file.
 pub const SCAN_CACHE_SCHEMA_VERSION: u32 = 1;
@@ -39,13 +47,6 @@ pub struct CachedScanIndex {
     pub schema_version: u32,
     pub index: VolumeIndex,
     pub saved_unix: i64,
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
 }
 
 fn push_u16(out: &mut Vec<u8>, value: u16) {
@@ -133,117 +134,151 @@ pub fn encode_scan_cache(index: &VolumeIndex, saved_unix: i64) -> Vec<u8> {
     out
 }
 
-struct Cursor<'a> {
-    data: &'a [u8],
-    position: usize,
+// A zlib stream has a bounded 32 KiB history. Pump it into the final arenas
+// through fixed-size buffers, checking the actual stream end and checksum.
+struct CacheInflater<R> {
+    source: R,
+    decoder: Decompress,
+    remaining: u64,
+    finished: bool,
 }
 
-impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, position: 0 }
-    }
-
-    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or_else(|| String::from("The scan cache header overflows its buffer."))?;
-        let slice = self.data.get(self.position..end).ok_or_else(|| {
-            String::from("The scan cache file is truncated before its declared payload.")
-        })?;
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, String> {
-        let bytes = self.take(8)?;
-        let mut array = [0u8; 8];
-        array.copy_from_slice(bytes);
-        Ok(u64::from_le_bytes(array))
-    }
-
-    fn i64(&mut self) -> Result<i64, String> {
-        let bytes = self.take(8)?;
-        let mut array = [0u8; 8];
-        array.copy_from_slice(bytes);
-        Ok(i64::from_le_bytes(array))
+impl<R: BufRead> Read for CacheInflater<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.finished || output.is_empty() {
+            return Ok(0);
+        }
+        let limit = output.len().min((self.remaining + 1) as usize);
+        loop {
+            let input = self.source.fill_buf()?;
+            let before_in = self.decoder.total_in();
+            let before_out = self.decoder.total_out();
+            let status = self.decoder.decompress(input, &mut output[..limit], FlushDecompress::None)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let consumed = (self.decoder.total_in() - before_in) as usize;
+            let produced = (self.decoder.total_out() - before_out) as usize;
+            self.source.consume(consumed);
+            self.remaining = self.remaining.checked_sub(produced as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Cache output exceeds its declared length."))?;
+            if status == Status::StreamEnd {
+                if self.remaining != 0 || !self.source.fill_buf()?.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Cache length or zlib trailer is invalid."));
+                }
+                self.finished = true;
+                return Ok(produced);
+            }
+            if produced > 0 {
+                return Ok(produced);
+            }
+            if consumed == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Compressed cache ended before its checksum."));
+            }
+        }
     }
 }
 
-/// Decodes and validates one cache payload. Any structural mismatch is an error.
+fn read_array<const N: usize>(source: &mut impl Read) -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    source.read_exact(&mut bytes).map_err(|error| format!("Failed to decode the scan cache: {error}"))?;
+    Ok(bytes)
+}
+
+fn reserve_cache_space<T>(values: &mut Vec<T>, needed: usize, limit: usize) -> Result<(), String> {
+    if needed > values.capacity() {
+        let capacity = needed.max(values.capacity().saturating_mul(2)).min(limit);
+        values.try_reserve_exact(capacity - values.len())
+            .map_err(|error| format!("Failed to allocate the bounded scan cache arena: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Decodes both legacy uncompressed and versioned zlib checkpoints.
 pub fn decode_scan_cache(bytes: &[u8]) -> Result<CachedScanIndex, String> {
-    let mut cursor = Cursor::new(bytes);
-    let magic = cursor.take(8)?;
-    if magic != SCAN_CACHE_MAGIC {
-        return Err(String::from(
-            "The scan cache signature does not match the CoreClean index format.",
-        ));
+    decode_scan_cache_from(bytes, bytes.len() as u64)
+}
+
+fn decode_scan_cache_from<R: BufRead>(mut source: R, file_len: u64) -> Result<CachedScanIndex, String> {
+    if file_len > MAX_CACHE_FILE_BYTES {
+        return Err(String::from("The scan cache file exceeds its maximum encoded size."));
     }
-    let schema_version = cursor.u32()?;
+    let magic = read_array::<8>(&mut source)?;
+    if &magic == COMPRESSED_CACHE_MAGIC {
+        let declared_len = u64::from_le_bytes(read_array(&mut source)?);
+        if !(CACHE_HEADER_BYTES..=MAX_DECOMPRESSED_BYTES).contains(&declared_len) {
+            return Err(String::from("The compressed scan cache declares an invalid decoded size."));
+        }
+        let mut payload = BufReader::new(CacheInflater {
+            source, decoder: Decompress::new(true), remaining: declared_len, finished: false,
+        });
+        if &read_array::<8>(&mut payload)? != SCAN_CACHE_MAGIC {
+            return Err(String::from("The compressed cache contains an invalid index signature."));
+        }
+        decode_scan_payload(payload, declared_len)
+    } else if &magic == SCAN_CACHE_MAGIC {
+        decode_scan_payload(source, file_len)
+    } else {
+        Err(String::from("The scan cache signature does not match the CoreClean index format."))
+    }
+}
+
+fn decode_scan_payload(mut source: impl Read, expected_len: u64) -> Result<CachedScanIndex, String> {
+    let schema_version = u32::from_le_bytes(read_array(&mut source)?);
     if schema_version != SCAN_CACHE_SCHEMA_VERSION {
         return Err(format!(
             "The scan cache schema version {schema_version} does not match the expected version {SCAN_CACHE_SCHEMA_VERSION}."
         ));
     }
-    let root_len = usize::from(cursor.u16()?);
-    let volume_root = String::from_utf8(cursor.take(root_len)?.to_vec())
+    let root_len = usize::from(u16::from_le_bytes(read_array(&mut source)?));
+    let mut root = vec![0; root_len];
+    source.read_exact(&mut root).map_err(|error| format!("Failed to read the cached volume root: {error}"))?;
+    let volume_root = String::from_utf8(root)
         .map_err(|_| String::from("The scan cache volume root is not valid UTF-8."))?;
-    if volume_root.is_empty() {
-        return Err(String::from("The scan cache volume root is empty."));
+    crate::mft::normalize_volume_spec(&volume_root)?;
+    let volume_serial = u32::from_le_bytes(read_array(&mut source)?);
+    let journal_id = u64::from_le_bytes(read_array(&mut source)?);
+    let journal_next_usn = i64::from_le_bytes(read_array(&mut source)?);
+    let saved_unix = i64::from_le_bytes(read_array(&mut source)?);
+    let elapsed_ms = u64::from_le_bytes(read_array(&mut source)?);
+    let total_files = u64::from_le_bytes(read_array(&mut source)?);
+    let total_dirs = u64::from_le_bytes(read_array(&mut source)?);
+    let total_bytes = u64::from_le_bytes(read_array(&mut source)?);
+    let node_count = u64::from_le_bytes(read_array(&mut source)?);
+    let arena_len = u64::from_le_bytes(read_array(&mut source)?);
+    if !(1..=MAX_CACHED_NODES).contains(&node_count) || arena_len > MAX_CACHED_ARENA_BYTES {
+        return Err(String::from("The scan cache declares node or filename counts outside the supported bounds."));
     }
-    let volume_serial = cursor.u32()?;
-    let journal_id = cursor.u64()?;
-    let journal_next_usn = cursor.i64()?;
-    let saved_unix = cursor.i64()?;
-    let elapsed_ms = cursor.u64()?;
-    let total_files = cursor.u64()?;
-    let total_dirs = cursor.u64()?;
-    let total_bytes = cursor.u64()?;
-    let node_count = cursor.u64()?;
-    let arena_len = cursor.u64()?;
-    if node_count > MAX_CACHED_NODES {
-        return Err(format!(
-            "The scan cache declares {node_count} MFT nodes, above the {MAX_CACHED_NODES} limit."
-        ));
+    if CACHE_HEADER_BYTES + root_len as u64 + node_count * FILE_NODE_WIRE_BYTES as u64 + arena_len != expected_len {
+        return Err(String::from("The scan cache declared length does not match its index layout."));
     }
-    if arena_len > MAX_CACHED_ARENA_BYTES {
-        return Err(format!(
-            "The scan cache declares a {arena_len}-byte name arena, above the {MAX_CACHED_ARENA_BYTES}-byte limit."
-        ));
+    if (journal_id == 0 && journal_next_usn != 0) || (journal_id != 0 && journal_next_usn <= 0) {
+        return Err(String::from("The scan cache contains an invalid journal baseline."));
     }
-    let node_count = usize::try_from(node_count)
-        .map_err(|_| String::from("The scan cache node count does not fit this platform."))?;
-    let arena_len = usize::try_from(arena_len)
-        .map_err(|_| String::from("The scan cache arena length does not fit this platform."))?;
-    let node_bytes = cursor.take(
-        node_count
-            .checked_mul(FILE_NODE_WIRE_BYTES)
-            .ok_or_else(|| String::from("The scan cache node payload overflows."))?,
-    )?;
-    let nodes: Vec<FileNode> = node_bytes
-        .as_chunks::<FILE_NODE_WIRE_BYTES>()
-        .0
-        .iter()
-        .map(|record| decode_node(record))
-        .collect();
-    let name_arena = cursor.take(arena_len)?.to_vec();
-    if cursor.position != bytes.len() {
-        return Err(String::from(
-            "The scan cache file carries trailing bytes beyond its declared payload.",
-        ));
+
+    let node_count = node_count as usize;
+    let arena_len = arena_len as usize;
+    let mut nodes = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    while nodes.len() < node_count {
+        let count = (chunk.len() / FILE_NODE_WIRE_BYTES).min(node_count - nodes.len());
+        let records = &mut chunk[..count * FILE_NODE_WIRE_BYTES];
+        source.read_exact(records)
+            .map_err(|error| format!("Failed to read the cached nodes: {error}"))?;
+        let needed = nodes.len() + count;
+        reserve_cache_space(&mut nodes, needed, node_count)?;
+        nodes.extend(records.chunks_exact(FILE_NODE_WIRE_BYTES).map(decode_node));
     }
-    if nodes.is_empty() {
-        return Err(String::from("The scan cache holds no MFT records."));
+    let mut name_arena = Vec::new();
+    while name_arena.len() < arena_len {
+        let length = chunk.len().min(arena_len - name_arena.len());
+        source.read_exact(&mut chunk[..length])
+            .map_err(|error| format!("Failed to read the cached filename arena: {error}"))?;
+        let needed = name_arena.len() + length;
+        reserve_cache_space(&mut name_arena, needed, arena_len)?;
+        name_arena.extend_from_slice(&chunk[..length]);
+    }
+    let mut end = [0; 1];
+    if source.read(&mut end).map_err(|error| format!("Invalid scan cache trailer: {error}"))? != 0 {
+        return Err(String::from("The scan cache file carries trailing bytes beyond its declared payload."));
     }
     for node in &nodes {
         if node.name_offset as usize + node.name_len as usize > name_arena.len() {
@@ -299,73 +334,93 @@ fn roots_match(left: &str, right: &str) -> bool {
 #[must_use]
 pub fn cache_cursor_is_valid(index: &VolumeIndex, journal: Option<&UsnJournalData>) -> bool {
     if index.journal_id == 0 || index.journal_next_usn <= 0 {
-        return true;
+        return index.journal_id == 0 && index.journal_next_usn == 0;
     }
     let Some(journal) = journal else {
         return false;
     };
     journal.journal_id == index.journal_id
-        && index.journal_next_usn >= journal.first_usn
+        && index.journal_next_usn >= journal.first_usn.max(journal.lowest_valid_usn)
         && index.journal_next_usn <= journal.next_usn
 }
 
-/// Persists the current index for its volume, replacing any earlier cache file.
-pub fn save_scan_cache(index: &VolumeIndex) -> Result<PathBuf, String> {
-    let path = cache_file_path(index.volume_serial);
+pub fn compress_scan_cache(payload: &[u8]) -> Result<Vec<u8>, String> {
+    write_compressed_cache(Vec::new(), payload)
+        .map_err(|error| format!("Failed to compress the scan cache: {error}"))
+}
+
+pub fn save_compressed_scan_cache(
+    volume_serial: u32,
+    compressed: &[u8],
+) -> Result<PathBuf, String> {
+    let path = cache_file_path(volume_serial);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create the scan cache folder: {error}"))?;
     }
-    let payload = encode_scan_cache(index, unix_now());
-    let temporary = path.with_extension("ccidx.tmp");
-    std::fs::write(&temporary, &payload)
-        .map_err(|error| format!("Failed to write the scan cache: {error}"))?;
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&temporary, &path)
-        .map_err(|error| format!("Failed to publish the scan cache: {error}"))?;
+    publish_scan_cache(&path, compressed)?;
     Ok(path)
 }
 
-/// Removes a cached index for one volume serial number.
-pub fn discard_scan_cache(volume_serial: u32) {
-    let _ = std::fs::remove_file(cache_file_path(volume_serial));
+fn publish_scan_cache(path: &std::path::Path, compressed: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension(format!("ccidx.{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create(&temporary)
+        .map_err(|error| format!("Failed to create the scan cache checkpoint: {error}"))?;
+    file.write_all(compressed)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("Failed to write the scan cache: {error}"))?;
+    drop(file);
+    // Rename over the existing file. If publication fails, keep the last usable checkpoint.
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("Failed to publish the scan cache: {error}"))?;
+    Ok(())
 }
 
-/// Loads a cache for `volume_root` only when schema, identity, and journal cursor all validate.
+fn write_compressed_cache<W: Write>(mut output: W, payload: &[u8]) -> std::io::Result<W> {
+    output.write_all(COMPRESSED_CACHE_MAGIC)?;
+    output.write_all(&(payload.len() as u64).to_le_bytes())?;
+    let mut encoder = ZlibEncoder::new(output, Compression::fast());
+    encoder.write_all(payload)?;
+    encoder.finish()
+}
+
+pub(crate) fn scan_cache_matches(
+    cached: &CachedScanIndex,
+    volume_root: &str,
+    serial: u32,
+    journal: impl FnOnce() -> Option<UsnJournalData>,
+) -> bool {
+    cached.index.volume_serial == serial && roots_match(&cached.index.volume_root, volume_root)
+        && cache_cursor_is_valid(&cached.index, journal().as_ref())
+}
+
+/// Loads a validated checkpoint, treating a damaged or stale checkpoint as a cache miss.
 pub fn load_scan_cache(volume_root: &str) -> Result<Option<CachedScanIndex>, String> {
     let serial = match crate::identity::volume_serial_for_root(volume_root) {
         Ok(serial) => serial,
         Err(_) => return Ok(None),
     };
-    let path = cache_file_path(serial);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "Failed to read the cached NTFS index at '{}': {error}",
-                path.display()
-            ))
-        }
+    load_scan_cache_at(&cache_file_path(serial), volume_root, serial, || {
+        crate::incremental::query_journal(volume_root).ok()
+    })
+}
+
+fn load_scan_cache_at(
+    path: &std::path::Path,
+    volume_root: &str,
+    serial: u32,
+    journal: impl FnOnce() -> Option<UsnJournalData>,
+) -> Result<Option<CachedScanIndex>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Failed to open the cached NTFS index at '{}': {error}", path.display())),
     };
-    let cached = match decode_scan_cache(&bytes) {
-        Ok(cached) => cached,
-        Err(_) => {
-            discard_scan_cache(serial);
-            return Ok(None);
-        }
+    let length = file.metadata().map_err(|error| format!("Failed to inspect the scan cache: {error}"))?.len();
+    let Ok(cached) = decode_scan_cache_from(BufReader::new(file.take(MAX_CACHE_FILE_BYTES + 1)), length) else {
+        return Ok(None);
     };
-    if cached.index.volume_serial != serial || !roots_match(&cached.index.volume_root, volume_root)
-    {
-        discard_scan_cache(serial);
-        return Ok(None);
-    }
-    let journal = crate::incremental::query_journal(volume_root).ok();
-    if !cache_cursor_is_valid(&cached.index, journal.as_ref()) {
-        discard_scan_cache(serial);
-        return Ok(None);
-    }
-    Ok(Some(cached))
+    Ok(scan_cache_matches(&cached, volume_root, serial, journal).then_some(cached))
 }
 
 #[cfg(test)]
@@ -423,6 +478,70 @@ mod tests {
     }
 
     #[test]
+    fn compressed_checkpoint_preserves_the_legacy_index_payload() {
+        let index = sample_index();
+        let payload = encode_scan_cache(&index, 42);
+        let compressed = write_compressed_cache(Vec::new(), &payload).expect("compress checkpoint");
+        assert!(compressed.starts_with(COMPRESSED_CACHE_MAGIC));
+        let cached = decode_scan_cache(&compressed).expect("load compressed checkpoint");
+        assert_eq!(cached.index.nodes, index.nodes);
+        assert_eq!(cached.index.name_arena, index.name_arena);
+        assert_eq!(cached.index.journal_next_usn, index.journal_next_usn);
+        assert_eq!(cached.saved_unix, 42);
+        let mut invalid = compressed;
+        invalid[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert!(decode_scan_cache(&invalid).is_err());
+    }
+
+    #[test]
+    fn versioned_cache_compresses_a_sparse_index_and_old_payloads_still_decode() {
+        let mut index = sample_index();
+        index.nodes.resize(16_384, FileNode::default());
+        let legacy = encode_scan_cache(&index, 42);
+        let compressed = compress_scan_cache(&legacy).unwrap();
+        assert!(compressed.len() < legacy.len() / 4);
+        for payload in [&legacy, &compressed] {
+            let decoded = decode_scan_cache(payload).unwrap();
+            assert_eq!(decoded.index.nodes, index.nodes);
+            assert_eq!(decoded.index.name_arena, index.name_arena);
+            assert_eq!(decoded.index.volume_serial, index.volume_serial);
+            assert_eq!(decoded.index.journal_next_usn, index.journal_next_usn);
+        }
+    }
+
+    #[test]
+    fn corruption_is_a_cache_miss_and_a_new_checkpoint_recovers() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let sandbox = std::env::temp_dir().join(format!("coreclean_verify_{stamp}_compressed_cache"));
+        std::fs::create_dir(&sandbox).unwrap();
+        let path = sandbox.join("index.ccidx");
+        let index = sample_index();
+        let valid = compress_scan_cache(&encode_scan_cache(&index, 42)).unwrap();
+        let live = UsnJournalData {
+            journal_id: index.journal_id, first_usn: 512, next_usn: 2048, ..Default::default()
+        };
+        let mut checksum_corrupt = valid.clone();
+        *checksum_corrupt.last_mut().unwrap() ^= 1;
+        let mut oversized = valid.clone();
+        oversized[8..16].copy_from_slice(&(MAX_DECOMPRESSED_BYTES + 1).to_le_bytes());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        for invalid in [&valid[..valid.len() - 1], &checksum_corrupt, &oversized, &trailing] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(load_scan_cache_at(&path, "C:\\", index.volume_serial, || Some(live)).unwrap().is_none());
+        }
+        publish_scan_cache(&path, &valid).unwrap();
+        assert!(load_scan_cache_at(&path, "C:\\", index.volume_serial, || Some(live)).unwrap().is_some());
+        assert!(load_scan_cache_at(&path, "D:\\", index.volume_serial, || Some(live)).unwrap().is_none());
+        assert!(load_scan_cache_at(&path, "C:\\", index.volume_serial + 1, || Some(live)).unwrap().is_none());
+        assert!(load_scan_cache_at(&path, "C:\\", index.volume_serial, || Some(UsnJournalData {
+            lowest_valid_usn: index.journal_next_usn + 1, ..live
+        })).unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+        std::fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
     fn scan_cache_rejects_foreign_signature_schema_and_truncation() {
         let mut payload = encode_scan_cache(&sample_index(), 1);
         payload[0] ^= 0xFF;
@@ -471,6 +590,8 @@ mod tests {
         assert!(!cache_cursor_is_valid(&index, None));
 
         index.journal_id = 0;
+        assert!(!cache_cursor_is_valid(&index, None));
+        index.journal_next_usn = 0;
         assert!(cache_cursor_is_valid(&index, None));
     }
 

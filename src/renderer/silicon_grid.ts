@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { FrameScheduler, JUNK_PULSE_INTERVAL_MS } from "./frame_scheduler";
 import {
   GPU_NODE_FLOATS,
   isStaleLayoutRevision,
@@ -834,6 +835,7 @@ in float v_discharge;
 uniform float u_time;
 uniform float u_discharge_age;
 uniform float u_highlight_junk;
+uniform float u_junk_pulse;
 uniform float u_is_3d;
 uniform float u_shadow_pass;
 uniform float u_container_roof_pass;
@@ -985,11 +987,10 @@ void main() {
   color = mix(color, color * 0.68, clamp(array_edges, 0.0, 1.0) * is_aggregate * 0.24);
 
   float is_junk = step(0.5, mod(v_meta.z, 2.0));
-  float junk_pulse = 0.5 + 0.5 * sin(u_time * 3.0);
   float is_selected = step(0.5, mod(floor(v_meta.z / 8.0), 2.0));
   color = mix(color, vec3(0.82, 0.20, 0.07), is_junk * u_highlight_junk * 0.24);
-  color += vec3(1.0, 0.31, 0.04) * is_junk * junk_pulse * border * u_highlight_junk * 0.8;
-  color += vec3(1.0, 0.56, 0.18) * is_junk * junk_pulse * border * u_highlight_junk * 0.45;
+  color += vec3(1.0, 0.31, 0.04) * is_junk * u_junk_pulse * border * u_highlight_junk * 0.8;
+  color += vec3(1.0, 0.56, 0.18) * is_junk * u_junk_pulse * border * u_highlight_junk * 0.45;
   color += vec3(0.28, 0.86, 1.0) * is_selected * border * 1.4;
   color = mix(color, vec3(0.018, 0.032, 0.052), v_discharge * 0.86);
 
@@ -1404,7 +1405,14 @@ export class SiliconGridRenderer {
   private nodeDischargeLoc: WebGLUniformLocation | null = null;
   private nodeHighlightJunkLoc: WebGLUniformLocation | null = null;
   private nodeInsetLoc: WebGLUniformLocation | null = null;
-  private rafId: number | null = null;
+  private nodeJunkPulseLoc: WebGLUniformLocation | null = null;
+  private readonly frames = new FrameScheduler(window, (nowMs) => this.renderFrame(nowMs));
+  private dieVisible = false;
+  private junkVisibilityDirty = true;
+  private visibleJunk = false;
+  private labelsSuppressed = false;
+  private sceneTimeSec = 0;
+  private wasMoving = false;
   private resizeObserver: ResizeObserver | null = null;
   private viewportTimer: number | null = null;
   private startTimeMs = 0;
@@ -1527,8 +1535,8 @@ export class SiliconGridRenderer {
       antialias: false,
       depth: true,
       stencil: false,
-      powerPreference: "high-performance",
-      preserveDrawingBuffer: false,
+      powerPreference: "low-power",
+      preserveDrawingBuffer: true,
     });
 
     if (!gl) {
@@ -1543,7 +1551,7 @@ export class SiliconGridRenderer {
     this.startTimeMs = performance.now();
     this.lastFrameMs = this.startTimeMs;
     this.onStatusChange("Ready — WebGL2 Online", true);
-    this.scheduleFrame();
+    this.updateFrameVisibility();
   }
 
   public refreshGpuNodes(discharge = false): void {
@@ -1590,9 +1598,11 @@ export class SiliconGridRenderer {
   }
 
   public setDieVisible(visible: boolean): void {
+    this.dieVisible = visible;
     const visibility = visible ? "visible" : "hidden";
     this.canvas.style.visibility = visibility;
     this.labelCanvas.style.visibility = visibility;
+    this.updateFrameVisibility();
   }
 
   public setCategoryVisibility(categoryId: number, visible: boolean): void {
@@ -1605,7 +1615,11 @@ export class SiliconGridRenderer {
   }
 
   public setHighlightJunk(enabled: boolean): void {
-    this.highlightJunk = enabled;
+    if (enabled !== this.highlightJunk) {
+      this.highlightJunk = enabled;
+      this.junkVisibilityDirty = true;
+      this.frames.invalidate();
+    }
   }
 
   public setRootPath(path: string): void {
@@ -1619,7 +1633,7 @@ export class SiliconGridRenderer {
       this.driveDetails = "";
       this.storageStyle = 0;
       this.usbChipLabelLengths = [0, 0];
-      this.overlayDirty = true;
+      this.invalidateOverlay();
       return;
     }
     const nextStorageStyle =
@@ -1640,7 +1654,7 @@ export class SiliconGridRenderer {
       );
     const usedBytes = Math.max(0, info.total_bytes - info.free_bytes);
     this.driveDetails = `${formatGigabytes(usedBytes)} GB USED / ${formatGigabytes(info.free_bytes)} GB FREE · ${info.file_system}`;
-    this.overlayDirty = true;
+    this.invalidateOverlay();
     if (storageStyleChanged && this.focusPath === null) {
       this.returnToOverview();
     }
@@ -1826,7 +1840,7 @@ export class SiliconGridRenderer {
       toZoom: zoom,
     };
     this.cameraDirty = true;
-    this.overlayDirty = true;
+    this.invalidateOverlay();
   }
 
   private returnToOverview(): void {
@@ -1899,6 +1913,7 @@ export class SiliconGridRenderer {
     this.orbitVelocityYaw = 0;
     this.orbitVelocityPitch = 0;
     this.navigateToBreadcrumb(0);
+    this.frames.invalidate();
   }
 
   public setViewMode(mode: "2d" | "3d"): void {
@@ -1955,7 +1970,7 @@ export class SiliconGridRenderer {
     this.orbitVelocityYaw = 0;
     this.orbitVelocityPitch = 0;
     this.cameraDirty = true;
-    this.overlayDirty = true;
+    this.invalidateOverlay();
     this.onOrbitHintChange(this.spaceHeld && this.viewMode === "3d");
     this.onViewModeChange(mode);
   }
@@ -1995,10 +2010,8 @@ export class SiliconGridRenderer {
   }
 
   public dispose(): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this.frames.dispose();
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
     if (this.viewportTimer !== null) {
       window.clearTimeout(this.viewportTimer);
       this.viewportTimer = null;
@@ -2074,6 +2087,7 @@ export class SiliconGridRenderer {
     this.nodeTimeLoc = gl.getUniformLocation(this.nodeProgram, "u_time");
     this.nodeDischargeLoc = gl.getUniformLocation(this.nodeProgram, "u_discharge_age");
     this.nodeHighlightJunkLoc = gl.getUniformLocation(this.nodeProgram, "u_highlight_junk");
+    this.nodeJunkPulseLoc = gl.getUniformLocation(this.nodeProgram, "u_junk_pulse");
     this.nodeInsetLoc = gl.getUniformLocation(this.nodeProgram, "u_inset_px");
 
     gl.bindVertexArray(this.nodeVao);
@@ -2148,9 +2162,11 @@ export class SiliconGridRenderer {
     window.addEventListener("keydown", this.handleViewModeKeydown);
     window.addEventListener("keyup", this.handleViewModeKeyup);
     window.addEventListener("blur", this.handleWindowBlur);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
     this.canvas.addEventListener("webglcontextlost", (event) => {
       event.preventDefault();
       this.contextLost = true;
+      this.updateFrameVisibility();
       this.onStatusChange("Warning — WebGL2 Context Lost", false);
     });
     this.canvas.addEventListener("webglcontextrestored", () => {
@@ -2160,6 +2176,8 @@ export class SiliconGridRenderer {
       this.contextLost = false;
       this.initPipeline(this.gl);
       this.syncCanvasSize();
+      this.invalidateOverlay();
+      this.updateFrameVisibility();
       this.onStatusChange("Ready — WebGL2 Online", true);
     });
   }
@@ -2191,6 +2209,7 @@ export class SiliconGridRenderer {
     this.targetCameraY = anchorWorldY + nextOffsetY;
     this.targetZoom = nextZoom;
     this.cameraTransition = null;
+    this.frames.invalidate();
     if (this.focusPath && nextZoom <= Math.max(0.05, this.overviewZoom * 1.12)) {
       this.returnToOverview();
     }
@@ -2228,7 +2247,7 @@ export class SiliconGridRenderer {
       this.cameraTransition = null;
       this.transitionStartMs = -1;
       this.cameraDirty = true;
-      this.overlayDirty = true;
+      this.invalidateOverlay();
       return;
     }
     this.onNodeHover(this.hitTest(event), event.clientX, event.clientY);
@@ -2281,6 +2300,7 @@ export class SiliconGridRenderer {
       this.canvas.releasePointerCapture(event.pointerId);
     }
     this.pointerGesture = null;
+    if (gesture.mode === "orbit") this.frames.invalidate();
   };
 
   private readonly handlePointerLeave = (): void => {
@@ -2355,7 +2375,7 @@ export class SiliconGridRenderer {
     }
     const node = this.hitTest(event);
     this.selectedNodeIndex = node ? node.nodeIndex : null;
-    this.overlayDirty = true;
+    this.invalidateOverlay();
     this.rebuildFilteredInstances();
     this.onNodeSelect(node, event.clientX, event.clientY);
   };
@@ -2488,7 +2508,7 @@ export class SiliconGridRenderer {
       this.instanceNodeIndices = [];
       this.instanceNodeMetadata = [];
       this.nodesDirty = true;
-      this.overlayDirty = true;
+      this.invalidateOverlay();
       return;
     }
     const visible: number[] = [];
@@ -2526,7 +2546,7 @@ export class SiliconGridRenderer {
     this.instanceNodeMetadata = visibleNodeMetadata;
     this.instanceCount = filtered.length / GPU_NODE_FLOATS;
     this.nodesDirty = true;
-    this.overlayDirty = true;
+    this.invalidateOverlay();
   }
 
   private syncCanvasSize(): void {
@@ -2541,19 +2561,36 @@ export class SiliconGridRenderer {
       this.labelCanvas.width = nextWidth;
       this.labelCanvas.height = nextHeight;
       this.gl?.viewport(0, 0, nextWidth, nextHeight);
-      this.overlayDirty = true;
+      this.invalidateOverlay();
     }
   }
 
-  private scheduleFrame(): void {
-    this.rafId = requestAnimationFrame((nowMs) => {
-      this.renderFrame(nowMs);
-      this.scheduleFrame();
-    });
+  private invalidateOverlay(): void {
+    this.overlayDirty = true;
+    this.junkVisibilityDirty = true;
+    this.frames.invalidate();
   }
 
+  private updateFrameVisibility(): void {
+    this.frames.setVisible(this.gl !== null && !this.contextLost && this.dieVisible && !document.hidden);
+  }
+
+  private readonly handleVisibilityChange = (): void => {
+    this.updateFrameVisibility();
+    if (document.hidden) {
+      if (this.viewportTimer !== null) {
+        window.clearTimeout(this.viewportTimer);
+        this.viewportTimer = null;
+      }
+    } else {
+      this.syncCanvasSize();
+      this.invalidateOverlay();
+      this.scheduleViewportRefresh();
+    }
+  };
+
   private scheduleViewportRefresh(): void {
-    if (!("__TAURI_INTERNALS__" in window)) {
+    if (document.hidden || !("__TAURI_INTERNALS__" in window)) {
       return;
     }
     this.viewportRevision += 1;
@@ -2763,7 +2800,7 @@ export class SiliconGridRenderer {
     ];
   }
 
-  private renderFrame(nowMs: number): void {
+  private renderFrame(nowMs: number): "idle" | "pulse" | "motion" {
     const gl = this.gl;
     if (
       this.contextLost ||
@@ -2773,7 +2810,7 @@ export class SiliconGridRenderer {
       !this.backgroundVao ||
       !this.nodeVao
     ) {
-      return;
+      return "idle";
     }
 
     const elapsedSec = (nowMs - this.startTimeMs) * 0.001;
@@ -2834,16 +2871,33 @@ export class SiliconGridRenderer {
       this.extrusion += (this.targetExtrusion - this.extrusion) * damping;
     }
     this.cameraYaw += (this.targetCameraYaw - this.cameraYaw) * damping;
+    const settled =
+      this.cameraTransition === null &&
+      this.transitionStartMs < 0 &&
+      (this.pointerGesture?.mode === "orbit" ||
+        (Math.abs(this.orbitVelocityYaw) <= 0.0001 && Math.abs(this.orbitVelocityPitch) <= 0.0001)) &&
+      Math.abs(this.targetCameraX - this.cameraX) < 0.0001 &&
+      Math.abs(this.targetCameraY - this.cameraY) < 0.0001 &&
+      Math.abs(this.targetZoom - this.zoom) < 0.0001 &&
+      Math.abs(this.targetCameraPitch - this.cameraPitch) < 0.0001 &&
+      Math.abs(this.targetCameraYaw - this.cameraYaw) < 0.0001 &&
+      Math.abs(this.targetExtrusion - this.extrusion) < 0.0001;
+    if (settled) {
+      this.cameraX = this.targetCameraX;
+      this.cameraY = this.targetCameraY;
+      this.zoom = this.targetZoom;
+      this.cameraPitch = this.targetCameraPitch;
+      this.cameraYaw = this.targetCameraYaw;
+      this.extrusion = this.targetExtrusion;
+    }
     if (
-      Math.abs(previousX - this.cameraX) > 0.00001 ||
-      Math.abs(previousY - this.cameraY) > 0.00001 ||
-      Math.abs(previousZoom - this.zoom) > 0.00001 ||
-      Math.abs(previousPitch - this.cameraPitch) > 0.00001 ||
-      Math.abs(previousYaw - this.cameraYaw) > 0.00001 ||
-      Math.abs(previousExtrusion - this.extrusion) > 0.00001
+      previousX !== this.cameraX || previousY !== this.cameraY || previousZoom !== this.zoom ||
+      previousPitch !== this.cameraPitch || previousYaw !== this.cameraYaw ||
+      previousExtrusion !== this.extrusion
     ) {
       this.cameraDirty = true;
       this.overlayDirty = true;
+      this.junkVisibilityDirty = true;
     }
     this.updateZoomHudState();
     updateViewProjection(
@@ -2863,13 +2917,6 @@ export class SiliconGridRenderer {
       this.lastViewportRefreshMs = nowMs;
       this.scheduleViewportRefresh();
     }
-    const settled =
-      Math.abs(this.targetCameraX - this.cameraX) < 0.0001 &&
-      Math.abs(this.targetCameraY - this.cameraY) < 0.0001 &&
-      Math.abs(this.targetZoom - this.zoom) < 0.0001 &&
-      Math.abs(this.targetCameraPitch - this.cameraPitch) < 0.0001 &&
-      Math.abs(this.targetCameraYaw - this.cameraYaw) < 0.0001 &&
-      Math.abs(this.targetExtrusion - this.extrusion) < 0.0001;
     if (settled && this.cameraDirty) {
       this.cameraDirty = false;
       this.scheduleViewportRefresh();
@@ -2879,6 +2926,15 @@ export class SiliconGridRenderer {
       this.dischargeStartSec < 0 || elapsedSec - this.dischargeStartSec >= 1.2
         ? -1
         : elapsedSec - this.dischargeStartSec;
+    const moving = !settled || dischargeAge >= 0;
+    if (moving || this.wasMoving) {
+      this.sceneTimeSec = elapsedSec;
+    }
+    this.wasMoving = moving;
+    if (!moving && this.junkVisibilityDirty) {
+      this.visibleJunk = this.hasVisibleJunk();
+      this.junkVisibilityDirty = false;
+    }
     const render3d =
       this.viewMode === "3d" || this.extrusion > 0.001 || this.cameraPitch > 0.001;
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -2889,7 +2945,7 @@ export class SiliconGridRenderer {
     gl.uniform2f(this.backgroundResolutionLoc, this.pixelWidth, this.pixelHeight);
     gl.uniform2f(this.backgroundCameraLoc, this.cameraX, this.cameraY);
     gl.uniform1f(this.backgroundAspectLoc, this.pixelWidth / this.pixelHeight);
-    gl.uniform1f(this.backgroundTimeLoc, elapsedSec);
+    gl.uniform1f(this.backgroundTimeLoc, this.sceneTimeSec);
     gl.uniform1f(this.backgroundDischargeLoc, dischargeAge);
     gl.uniform1f(this.backgroundZoomLoc, this.zoom);
     const storageBoardStrength = this.getStorageBoardStrength();
@@ -2927,7 +2983,10 @@ export class SiliconGridRenderer {
     gl.uniform1f(this.nodeShadowPassLoc, render3d ? 1 : 0);
     gl.uniform1f(this.nodeContainerRoofPassLoc, 0);
     gl.uniformMatrix4fv(this.nodeViewProjectionLoc, false, this.viewProjectionMatrix);
-    gl.uniform1f(this.nodeTimeLoc, elapsedSec);
+    gl.uniform1f(this.nodeTimeLoc, this.sceneTimeSec);
+    const pulseTime = Math.floor((nowMs - this.startTimeMs) / JUNK_PULSE_INTERVAL_MS) *
+      JUNK_PULSE_INTERVAL_MS / 1000;
+    gl.uniform1f(this.nodeJunkPulseLoc, 0.5 + 0.5 * Math.sin(pulseTime * 3));
     gl.uniform1f(this.nodeDischargeLoc, dischargeAge);
     gl.uniform1f(this.nodeHighlightJunkLoc, this.highlightJunk ? 1 : 0);
     gl.uniform1f(
@@ -2984,9 +3043,11 @@ export class SiliconGridRenderer {
       gl.uniform1f(this.nodeContainerRoofPassLoc, 0);
     }
     gl.bindVertexArray(null);
-    if (this.overlayDirty) {
-      this.drawNodeLabels();
+    const suppressLabels = dischargeAge >= 0 && dischargeAge < 0.6;
+    if (this.overlayDirty || suppressLabels !== this.labelsSuppressed) {
+      this.drawNodeLabels(suppressLabels);
       this.overlayDirty = false;
+      this.labelsSuppressed = suppressLabels;
     }
     if (this.loadMessage !== null && this.hasFreshBuffer) {
       this.loadMessage = null;
@@ -3002,6 +3063,41 @@ export class SiliconGridRenderer {
       this.pendingDischargeBuffer = null;
       this.applyGpuNodeBuffer(wrapGpuNodeBuffer(pending.buffer), pending.metadata);
     }
+    if (dischargeAge < 0) this.dischargeStartSec = -1;
+    return moving ? "motion" : this.highlightJunk && this.visibleJunk ? "pulse" : "idle";
+  }
+
+  private hasVisibleJunk(): boolean {
+    const data = this.instanceData;
+    const heights = this.instanceHeights;
+    if (!this.highlightJunk || !data || !heights) return false;
+    const matrix = this.viewProjectionMatrix;
+    // The orthographic matrix lets us test the extents of each junk node's box
+    // against the clip rectangle, including the height of its extruded sides.
+    for (let offset = 0; offset < data.length; offset += GPU_NODE_FLOATS) {
+      if ((Math.trunc(data[offset + 6]) & 1) === 0) continue;
+      const x = data[offset];
+      const y = data[offset + 1];
+      const z = hierarchyBase(data[offset + 4]) * this.extrusion;
+      const w = data[offset + 2];
+      const h = data[offset + 3];
+      const height = heights[offset / GPU_NODE_FLOATS] * this.extrusion;
+      const clipX = matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12];
+      const clipY = matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13];
+      const widthX = matrix[0] * w;
+      const depthX = matrix[4] * h;
+      const heightX = matrix[8] * height;
+      const widthY = matrix[1] * w;
+      const depthY = matrix[5] * h;
+      const heightY = matrix[9] * height;
+      if (clipX + Math.min(0, widthX) + Math.min(0, depthX) + Math.min(0, heightX) < 1 &&
+          clipX + Math.max(0, widthX) + Math.max(0, depthX) + Math.max(0, heightX) > -1 &&
+          clipY + Math.min(0, widthY) + Math.min(0, depthY) + Math.min(0, heightY) < 1 &&
+          clipY + Math.max(0, widthY) + Math.max(0, depthY) + Math.max(0, heightY) > -1) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Opacity of the storage blueprint; it fades out as the camera dives into the die. */
@@ -3074,16 +3170,10 @@ export class SiliconGridRenderer {
     context.restore();
   }
 
-  private drawNodeLabels(): void {
+  private drawNodeLabels(suppressed: boolean): void {
     const context = this.labelContext;
     context.clearRect(0, 0, this.pixelWidth, this.pixelHeight);
-    const dischargeAge =
-      this.dischargeStartSec < 0
-        ? -1
-        : (performance.now() - this.startTimeMs) * 0.001 - this.dischargeStartSec;
-    if (dischargeAge >= 0 && dischargeAge < 0.6) {
-      return;
-    }
+    if (suppressed) return;
     const data = this.instanceData;
     if (!data || this.pixelWidth === 0 || this.pixelHeight === 0) {
       return;

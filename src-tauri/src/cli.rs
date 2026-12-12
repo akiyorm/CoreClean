@@ -29,6 +29,11 @@ pub enum CliAction {
     CleanExecute {
         rules_file: Option<String>,
     },
+    MftHelper {
+        pipe_name: String,
+        volume: String,
+        token: String,
+    },
 }
 
 /// Parses process command-line arguments (skipping argv[0]).
@@ -142,6 +147,28 @@ where
                 ));
             }
             Ok(CliAction::CleanExecute { rules_file })
+        }
+        "--mft-helper" => {
+            let Some(pipe_name) = iter.next() else {
+                return Err(String::from("Missing pipe name for --mft-helper."));
+            };
+            let Some(volume) = iter.next() else {
+                return Err(String::from("Missing volume for --mft-helper."));
+            };
+            let Some(token) = iter.next() else {
+                return Err(String::from("Missing session token for --mft-helper."));
+            };
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "Unexpected argument '{}' after --mft-helper.",
+                    extra.as_ref()
+                ));
+            }
+            Ok(CliAction::MftHelper {
+                pipe_name: pipe_name.as_ref().to_owned(),
+                volume: volume.as_ref().to_owned(),
+                token: token.as_ref().to_owned(),
+            })
         }
         other => Err(format!("Unknown CLI option '{other}'.")),
     }
@@ -276,6 +303,17 @@ pub fn handle_cli_args() -> Option<ExitCode> {
         },
         Ok(CliAction::CleanDryRun { rules_file }) => run_cli_clean(false, rules_file),
         Ok(CliAction::CleanExecute { rules_file }) => run_cli_clean(true, rules_file),
+        Ok(CliAction::MftHelper {
+            pipe_name,
+            volume,
+            token,
+        }) => match crate::platform::serve_mft_helper_pipe(&pipe_name, &volume, &token) {
+            Ok(()) => Some(ExitCode::SUCCESS),
+            Err(err) => {
+                eprintln!("CoreClean MFT helper error: {err}");
+                Some(ExitCode::FAILURE)
+            }
+        },
         Err(err) => {
             eprintln!("CoreClean CLI error: {err}");
             Some(ExitCode::FAILURE)
@@ -493,11 +531,14 @@ mod tests {
     }
 
     #[test]
-    fn formats_health_response_with_locked_version() {
+    fn formats_health_response_with_package_version() {
         let raw = String::from_utf8(build_http_response("GET /health HTTP/1.1"))
             .expect("valid UTF-8 HTTP response");
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(raw.ends_with(r#"{"status":"ok","app":"CoreClean","version":"1.0.0"}"#));
+        assert!(raw.ends_with(&format!(
+            r#"{{"status":"ok","app":"CoreClean","version":"{}"}}"#,
+            env!("CARGO_PKG_VERSION")
+        )));
     }
 
     #[test]
@@ -528,6 +569,6 @@ mod tests {
 
         let response = String::from_utf8(response).expect("health response is UTF-8");
         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(response.ends_with(r#"{"status":"ok","app":"CoreClean","version":"1.0.0"}"#));
+        assert!(response.ends_with(&health_json_payload()));
     }
 }

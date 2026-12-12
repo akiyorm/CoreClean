@@ -1,24 +1,25 @@
 //! Deterministic BleachBit-grade TOML rule engine, compile-time Hardcoded Safelist,
 //! process-guarded SQLite VACUUM, and SQLite audit logger.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_SHARING_VIOLATION, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    DeleteFileW, MoveFileExW, RemoveDirectoryW, MOVEFILE_DELAY_UNTIL_REBOOT,
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 
 use crate::identity::{
-    identity_from_index, verify_path_available, verify_path_identity, IdentityVerdict,
-    TargetIdentity,
+    capture_path_identity, identity_from_index, preview_deletion_entry, verify_path_identity,
+    DeletionError, DeletionKind, DeletionSnapshot, IdentityVerdict, TargetIdentity,
+    VerifiedDeletion,
 };
 use crate::ipc_types::{APP_NAME, APP_VERSION};
 use crate::mft::{VolumeIndex, NODE_FLAG_JUNK, NTFS_ROOT_FRN};
@@ -119,7 +120,25 @@ fn default_action_delete() -> String {
     String::from("delete")
 }
 
-/// Options controlling clean evaluation and execution.
+/// Options for the read-only Dry-Run preview command (cannot execute deletions).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PreviewCleanOptions {
+    /// Optional subset of rule IDs to evaluate. Empty means all enabled rules.
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
+}
+
+/// Options for executing a previously previewed and verified Dry-Run plan.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecuteCleanOptions {
+    /// Plan token issued by [`preview_cleaner`].
+    pub plan_token: String,
+    /// Legacy option. Locked files are skipped and must be verified again on retry.
+    #[serde(default)]
+    pub schedule_locked_on_reboot: bool,
+}
+
+/// Options controlling CLI and test clean evaluation and execution.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CleanOptions {
     /// Must be explicitly `true` to modify or delete files; defaults to `false` (Dry-Run).
@@ -128,7 +147,7 @@ pub struct CleanOptions {
     /// Optional subset of rule IDs to evaluate. Empty means all `default_enabled` rules.
     #[serde(default)]
     pub rule_ids: Vec<String>,
-    /// Queue locked files (`ERROR_SHARING_VIOLATION`) via `MoveFileExW` on reboot.
+    /// Legacy option. Locked files are skipped and must be verified again on retry.
     #[serde(default)]
     pub schedule_locked_on_reboot: bool,
     /// Optional override directory for rules/audit DB (used for isolated testing).
@@ -137,6 +156,57 @@ pub struct CleanOptions {
     /// Optional custom SQLite audit database path.
     #[serde(default)]
     pub audit_db_path: Option<String>,
+}
+
+/// Exact file target snapshot bound to a Dry-Run plan.
+#[derive(Debug, Clone)]
+pub struct PlannedFileTarget {
+    pub rule_idx: usize,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub(crate) entry: DeletionSnapshot,
+}
+
+/// Exact SQLite vacuum target snapshot bound to a Dry-Run plan.
+#[derive(Debug, Clone)]
+pub struct PlannedVacuumTarget {
+    pub rule_idx: usize,
+    pub path: PathBuf,
+    pub process_guard: Option<String>,
+    pub expected_identity: TargetIdentity,
+}
+
+/// Exact directory deletion target snapshot bound to a Dry-Run plan.
+#[derive(Debug, Clone)]
+pub struct PlannedDirTarget {
+    pub rule_idx: usize,
+    pub path: PathBuf,
+    pub(crate) entry: DeletionSnapshot,
+}
+
+/// Per-rule baseline counters already recorded during Dry-Run plan generation.
+#[derive(Debug, Clone)]
+pub struct PlannedRuleBaseline {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub category: String,
+    pub blocked_safelist: u64,
+    pub skipped_filtered: u64,
+    pub identity_mismatches: u64,
+}
+
+/// Immutable execution plan produced by [`preview_cleaner`] and consumed by [`execute_planned_clean`].
+#[derive(Debug, Clone)]
+pub struct PendingCleanPlan {
+    pub plan_token: String,
+    pub overrides_digest: u64,
+    pub audit_db_path: PathBuf,
+    pub rule_baselines: Vec<PlannedRuleBaseline>,
+    pub planned_files: Vec<PlannedFileTarget>,
+    pub planned_vacuums: Vec<PlannedVacuumTarget>,
+    pub planned_dirs: Vec<PlannedDirTarget>,
+    pub flush_dns_targets: Vec<(usize, String)>,
+    pub baseline_issue_items: Vec<CleanCandidateItem>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -171,6 +241,8 @@ pub struct RuleCleanSummary {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CleanReport {
     pub dry_run: bool,
+    #[serde(default)]
+    pub plan_token: Option<String>,
     pub total_matched_files: u64,
     pub total_bytes_targeted: u64,
     pub total_bytes_freed: u64,
@@ -316,12 +388,22 @@ pub fn is_safelisted_path(path: &str) -> bool {
         return true;
     }
 
-    for &prefix in HARDCODED_SAFELIST_PREFIXES {
-        if canon == prefix {
-            return true;
-        }
-        if canon.starts_with(prefix) && canon.as_bytes().get(prefix.len()) == Some(&b'\\') {
-            return true;
+    if let Some(relative) = canon.get(2..).filter(|_| {
+        canon
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && canon.as_bytes().get(1) == Some(&b':')
+    }) {
+        for &prefix in HARDCODED_SAFELIST_PREFIXES {
+            let suffix = &prefix[2..];
+            if relative == suffix
+                || relative
+                    .strip_prefix(suffix)
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            {
+                return true;
+            }
         }
     }
 
@@ -524,8 +606,7 @@ pub fn list_rule_views(
 ) -> Result<Vec<CleanerRuleView>, String> {
     let ruleset = load_cleaner_ruleset(custom_rules_toml)?;
     let overrides =
-        crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))
-            .unwrap_or_default();
+        crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))?;
     let capabilities = crate::detect::detect_capabilities();
     Ok(ruleset
         .cleaner
@@ -645,19 +726,166 @@ pub fn running_process_names() -> HashSet<String> {
     set
 }
 
+static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn generate_plan_token() -> String {
+    let seq = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    format!("plan-{seq}-{nanos:x}")
+}
+
+fn compute_overrides_digest(overrides: &BTreeMap<String, RuleOverride>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    overrides.len().hash(&mut hasher);
+    for (key, entry) in overrides {
+        key.hash(&mut hasher);
+        entry.rule_id.hash(&mut hasher);
+        entry.enabled.hash(&mut hasher);
+        entry.include.hash(&mut hasher);
+        entry.exclude.hash(&mut hasher);
+        entry.min_size_bytes.hash(&mut hasher);
+        entry.max_size_bytes.hash(&mut hasher);
+        entry.min_age_days.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Evaluates rules against an optional [`VolumeIndex`] in Dry-Run mode and returns both the
+/// user-facing preview [`CleanReport`] and an immutable [`PendingCleanPlan`] bound to exact
+/// file/directory NTFS identities and rule overrides.
+pub fn preview_cleaner(
+    index: Option<&mut VolumeIndex>,
+    options: &PreviewCleanOptions,
+) -> Result<(CleanReport, PendingCleanPlan), String> {
+    let internal = CleanOptions {
+        execute: false,
+        rule_ids: options.rule_ids.clone(),
+        schedule_locked_on_reboot: false,
+        custom_rules_toml: None,
+        audit_db_path: None,
+    };
+    build_preview_and_plan(index, &internal, true)
+}
+
+/// Executes a previously verified [`PendingCleanPlan`] without re-expanding directory globs,
+/// rejecting execution if rule overrides changed, the plan token mismatches, or any target's
+/// NTFS identity changed since the Dry-Run preview.
+pub fn execute_planned_clean(
+    index: Option<&mut VolumeIndex>,
+    plan: PendingCleanPlan,
+    options: &ExecuteCleanOptions,
+    on_delete: impl FnMut(TargetIdentity),
+) -> Result<CleanReport, String> {
+    if plan.plan_token != options.plan_token {
+        return Err(String::from(
+            "Clean execution rejected: Dry-Run preview token is missing or stale. Run a fresh Dry-Run Preview first.",
+        ));
+    }
+    execute_planned_clean_inner(index, plan, true, on_delete)
+}
+
 /// Evaluates rules against an optional [`VolumeIndex`] (marking `NODE_FLAG_JUNK` on matched nodes)
 /// or directly against resolved filesystem targets when running standalone CLI sandbox cleanups.
 pub fn run_cleaner(
     mut index: Option<&mut VolumeIndex>,
     options: &CleanOptions,
 ) -> Result<CleanReport, String> {
+    if !options.execute {
+        let (mut report, _) = build_preview_and_plan(index, options, true)?;
+        report.plan_token = None;
+        return Ok(report);
+    }
+
+    let (_, plan) = build_preview_and_plan(index.as_deref_mut(), options, false)?;
+    execute_planned_clean_inner(index, plan, false, |_| {})
+}
+
+fn resolve_target_identity(
+    path: &Path,
+    scan_identity: Option<TargetIdentity>,
+    scanned_index: bool,
+) -> Result<TargetIdentity, (&'static str, String)> {
+    match scan_identity {
+        Some(expected) => match verify_path_identity(path, expected) {
+            IdentityVerdict::Verified => Ok(expected),
+            IdentityVerdict::Changed { expected, observed } => Err((
+                "SKIPPED_IDENTITY_CHANGED",
+                format!("SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"),
+            )),
+            IdentityVerdict::Unavailable(reason) => Err((
+                "SKIPPED_IDENTITY_UNAVAILABLE",
+                format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
+            )),
+        },
+        None if scanned_index => Err((
+            "SKIPPED_UNSCANNED_TARGET",
+            String::from("SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)"),
+        )),
+        // Even without an MFT index, capture the live NTFS identity during preview so
+        // execution still catches any TOCTOU swap before deleting or vacuuming.
+        None => capture_path_identity(path).map_err(|reason| {
+            (
+                "SKIPPED_IDENTITY_UNAVAILABLE",
+                format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
+            )
+        }),
+    }
+}
+
+fn snapshot_deletion(
+    path: &Path,
+    kind: DeletionKind,
+    scan_identity: Option<TargetIdentity>,
+    scanned_index: bool,
+) -> Result<DeletionSnapshot, String> {
+    if scanned_index && scan_identity.is_none() {
+        return Err(String::from(
+            "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
+        ));
+    }
+    let entry = preview_deletion_entry(path).map_err(identity_skip)?;
+    if let Some(expected) = scan_identity.filter(|&expected| expected != entry.identity) {
+        return Err(format!(
+            "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {})",
+            entry.identity
+        ));
+    }
+    if entry.kind != kind {
+        return Err(String::from(
+            "SKIPPED_IDENTITY_CHANGED (the target has a different object type)",
+        ));
+    }
+    if is_safelisted_path(&entry.resolved_path) {
+        return Err(String::from(
+            "SKIPPED_IDENTITY_UNAVAILABLE (resolved target is safelisted)",
+        ));
+    }
+    Ok(entry)
+}
+
+fn identity_skip(error: DeletionError) -> String {
+    let status = match &error {
+        DeletionError::Changed(_) => "SKIPPED_IDENTITY_CHANGED",
+        _ => "SKIPPED_IDENTITY_UNAVAILABLE",
+    };
+    format!("{status} ({error})")
+}
+
+fn build_preview_and_plan(
+    mut index: Option<&mut VolumeIndex>,
+    options: &CleanOptions,
+    record_audit: bool,
+) -> Result<(CleanReport, PendingCleanPlan), String> {
     let start_time = Instant::now();
     let ruleset = load_cleaner_ruleset(options.custom_rules_toml.as_deref())?;
     let capabilities = crate::detect::detect_capabilities();
     let active_procs = running_process_names();
     let override_path = resolve_audit_db_path(options.audit_db_path.as_deref());
-    let scope_overrides =
-        crate::rule_overrides::load_overrides_from(&override_path).unwrap_or_default();
+    let scope_overrides = crate::rule_overrides::load_overrides_from(&override_path)?;
+    let overrides_digest = compute_overrides_digest(&scope_overrides);
 
     let selected_ids: HashSet<String> = options
         .rule_ids
@@ -670,13 +898,19 @@ pub fn run_cleaner(
     let scanned_index = index.is_some();
 
     let mut rule_summaries = Vec::new();
+    let mut rule_baselines = Vec::new();
     let mut sample_items = Vec::new();
     let mut issue_items = Vec::new();
+    let mut planned_files = Vec::new();
+    let mut planned_vacuums = Vec::new();
+    let mut planned_dirs = Vec::new();
+    let mut flush_dns_targets = Vec::new();
+    let mut seen_file_paths: HashSet<String> = HashSet::new();
+    let mut seen_dir_paths: HashSet<String> = HashSet::new();
+
     let mut total_matched_files: u64 = 0;
     let mut total_bytes_targeted: u64 = 0;
-    let mut total_bytes_freed: u64 = 0;
     let mut total_skipped_locked: u64 = 0;
-    let mut total_failed: u64 = 0;
     let mut total_blocked_safelist: u64 = 0;
     let mut total_identity_verified: u64 = 0;
     let mut total_identity_mismatches: u64 = 0;
@@ -698,6 +932,7 @@ pub fn run_cleaner(
             continue;
         }
         let scope = build_scope(rule, rule_override);
+        let rule_idx = rule_baselines.len();
 
         let mut summary = RuleCleanSummary {
             rule_id: rule.id.clone(),
@@ -737,22 +972,7 @@ pub fn run_cleaner(
             }
 
             if target.action.eq_ignore_ascii_case("flush_dns") {
-                // The resolver cache lives in memory, so a dry run only reports the rule as ready.
-                if options.execute {
-                    if let Err(error) = flush_dns_resolver_cache() {
-                        summary.failed += 1;
-                        if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
-                            issue_items.push(CleanCandidateItem {
-                                rule_id: rule.id.clone(),
-                                rule_name: rule.name.clone(),
-                                path: expanded.clone(),
-                                size_bytes: 0,
-                                action: target.action.clone(),
-                                status: format!("ERROR: {error}"),
-                            });
-                        }
-                    }
-                }
+                flush_dns_targets.push((rule_idx, expanded));
                 continue;
             }
 
@@ -777,12 +997,12 @@ pub fn run_cleaner(
                             vacuum_identity = identity_from_index(idx_mut, node_idx);
                         }
                     }
-                    evaluate_vacuum_target(
+                    if let Some(planned) = preview_vacuum_target(
                         rule,
+                        rule_idx,
                         target,
                         target_path,
                         &active_procs,
-                        options.execute,
                         IdentitySnapshot {
                             expected: vacuum_identity,
                             scanned: scanned_index,
@@ -792,7 +1012,9 @@ pub fn run_cleaner(
                             sample_items: &mut sample_items,
                             issue_items: &mut issue_items,
                         },
-                    );
+                    ) {
+                        planned_vacuums.push(planned);
+                    }
                     continue;
                 }
 
@@ -806,6 +1028,8 @@ pub fn run_cleaner(
                     &mut candidate_files,
                     &mut candidate_dirs,
                     &mut summary,
+                    &mut issue_items,
+                    rule,
                 );
 
                 for file_path in candidate_files {
@@ -816,7 +1040,11 @@ pub fn run_cleaner(
                     }
 
                     let canon = canonicalize_win_path(&file_str);
-                    let metadata = std::fs::metadata(&file_path).ok();
+                    if !seen_file_paths.insert(canon.clone()) {
+                        continue;
+                    }
+
+                    let metadata = std::fs::symlink_metadata(&file_path).ok();
                     let candidate_size = metadata.as_ref().map(|entry| entry.len()).unwrap_or(0);
                     if scope.is_excluded(&canon)
                         || !scope.is_included(&canon)
@@ -850,116 +1078,330 @@ pub fn run_cleaner(
                         }
                     }
 
-                    let file_size = candidate_size;
-
-                    // Pre-operation target identity verification: the path alone never authorizes a deletion.
-                    let identity_verdict = match scan_identity {
-                        Some(expected) => verify_path_identity(&file_path, expected),
-                        None if scanned_index => {
+                    let entry = match snapshot_deletion(
+                        &file_path,
+                        DeletionKind::File,
+                        scan_identity,
+                        scanned_index,
+                    ) {
+                        Ok(entry) => {
+                            summary.identity_verified += 1;
+                            entry
+                        }
+                        Err(status) => {
                             record_identity_rejection(
                                 rule,
                                 &file_str,
-                                file_size,
+                                candidate_size,
                                 "delete",
-                                String::from(
-                                    "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
-                                ),
+                                status,
                                 &mut summary,
                                 &mut issue_items,
                             );
                             continue;
                         }
-                        None => verify_path_available(&file_path),
                     };
-                    match identity_verdict {
-                        IdentityVerdict::Verified => summary.identity_verified += 1,
-                        IdentityVerdict::Changed { expected, observed } => {
-                            record_identity_rejection(
-                                rule,
-                                &file_str,
-                                file_size,
-                                "delete",
-                                format!(
-                                    "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"
-                                ),
-                                &mut summary,
-                                &mut issue_items,
-                            );
-                            continue;
-                        }
-                        IdentityVerdict::Unavailable(reason) => {
-                            record_identity_rejection(
-                                rule,
-                                &file_str,
-                                file_size,
-                                "delete",
-                                format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
-                                &mut summary,
-                                &mut issue_items,
-                            );
-                            continue;
-                        }
-                    }
 
                     summary.matched_files += 1;
-                    summary.bytes_targeted = summary.bytes_targeted.saturating_add(file_size);
+                    summary.bytes_targeted = summary.bytes_targeted.saturating_add(candidate_size);
+                    planned_files.push(PlannedFileTarget {
+                        rule_idx,
+                        path: file_path,
+                        size_bytes: candidate_size,
+                        entry,
+                    });
 
-                    let status = if !options.execute {
-                        String::from("DRY_RUN_READY")
-                    } else {
-                        match delete_file_win32(&file_path, options.schedule_locked_on_reboot) {
-                            DeleteOutcome::Deleted => {
-                                summary.bytes_freed = summary.bytes_freed.saturating_add(file_size);
-                                String::from("DELETED")
-                            }
-                            DeleteOutcome::ScheduledReboot => {
-                                summary.skipped_locked += 1;
-                                String::from("SCHEDULED_REBOOT")
-                            }
-                            DeleteOutcome::SkippedLocked => {
-                                summary.skipped_locked += 1;
-                                String::from("SKIPPED_LOCKED")
-                            }
-                            DeleteOutcome::Failed(msg) => {
-                                summary.failed += 1;
-                                format!("ERROR: {msg}")
-                            }
-                        }
-                    };
-
-                    let item = CleanCandidateItem {
-                        rule_id: rule.id.clone(),
-                        rule_name: rule.name.clone(),
-                        path: file_str,
-                        size_bytes: file_size,
-                        action: String::from("delete"),
-                        status,
-                    };
-                    if item.status == "SKIPPED_LOCKED"
-                        || item.status == "SCHEDULED_REBOOT"
-                        || item.status.starts_with("ERROR:")
-                    {
-                        issue_items.push(item.clone());
-                    }
                     if sample_items.len() < 120 {
-                        sample_items.push(item);
+                        sample_items.push(CleanCandidateItem {
+                            rule_id: rule.id.clone(),
+                            rule_name: rule.name.clone(),
+                            path: file_str,
+                            size_bytes: candidate_size,
+                            action: String::from("delete"),
+                            status: String::from("DRY_RUN_READY"),
+                        });
                     }
                 }
 
-                if options.execute && target.delete_empty_dirs {
-                    // Remove deepest empty subdirectories first.
-                    candidate_dirs
-                        .sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+                if target.delete_empty_dirs {
+                    candidate_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
                     for dir in candidate_dirs {
-                        let dir_str = dir.to_string_lossy();
-                        if !is_safelisted_path(&dir_str) {
-                            let _ = remove_empty_dir_win32(&dir);
+                        let dir_str = dir.to_string_lossy().into_owned();
+                        if is_safelisted_path(&dir_str) {
+                            continue;
+                        }
+                        let canon_dir = canonicalize_win_path(&dir_str);
+                        if !seen_dir_paths.insert(canon_dir.clone()) {
+                            continue;
+                        }
+                        let mut dir_scan_identity: Option<TargetIdentity> = None;
+                        if let (Some(idx_mut), Some(path_lookup)) =
+                            (index.as_deref_mut(), mft_path_lookup.as_ref())
+                        {
+                            if let Some(node_idx) = path_lookup.find_node(idx_mut, &canon_dir) {
+                                dir_scan_identity = identity_from_index(idx_mut, node_idx);
+                            }
+                        }
+                        match snapshot_deletion(
+                            &dir,
+                            DeletionKind::Directory,
+                            dir_scan_identity,
+                            scanned_index,
+                        ) {
+                            Ok(entry) => planned_dirs.push(PlannedDirTarget {
+                                rule_idx,
+                                path: dir,
+                                entry,
+                            }),
+                            Err(status) => record_identity_rejection(
+                                rule,
+                                &dir_str,
+                                0,
+                                "rmdir",
+                                status,
+                                &mut summary,
+                                &mut issue_items,
+                            ),
                         }
                     }
                 }
             }
         }
 
+        total_matched_files += summary.matched_files;
+        total_bytes_targeted += summary.bytes_targeted;
+        total_skipped_locked += summary.skipped_locked;
+        total_blocked_safelist += summary.blocked_safelist;
+        total_identity_verified += summary.identity_verified;
+        total_identity_mismatches += summary.identity_mismatches;
+        total_skipped_filtered += summary.skipped_filtered;
+        rule_baselines.push(PlannedRuleBaseline {
+            rule_id: summary.rule_id.clone(),
+            rule_name: summary.rule_name.clone(),
+            category: summary.category.clone(),
+            blocked_safelist: summary.blocked_safelist,
+            skipped_filtered: summary.skipped_filtered,
+            identity_mismatches: summary.identity_mismatches,
+        });
+        rule_summaries.push(summary);
+    }
+
+    planned_dirs.sort_by_key(|entry| std::cmp::Reverse(entry.path.components().count()));
+
+    let plan_token = generate_plan_token();
+    let elapsed_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut report = CleanReport {
+        dry_run: true,
+        plan_token: Some(plan_token.clone()),
+        total_matched_files,
+        total_bytes_targeted,
+        total_bytes_freed: 0,
+        total_skipped_locked,
+        total_failed: 0,
+        total_blocked_safelist,
+        total_identity_verified,
+        total_identity_mismatches,
+        total_skipped_filtered,
+        elapsed_ms,
+        audit_log_path: override_path.to_string_lossy().into_owned(),
+        rules: rule_summaries,
+        sample_items,
+        issue_items: issue_items.clone(),
+    };
+
+    if record_audit {
+        if let Err(err) = record_audit_log(&override_path, &report) {
+            report.audit_log_path = format!("audit_log_skipped ({err})");
+        }
+    }
+
+    let plan = PendingCleanPlan {
+        plan_token,
+        overrides_digest,
+        audit_db_path: override_path,
+        rule_baselines,
+        planned_files,
+        planned_vacuums,
+        planned_dirs,
+        flush_dns_targets,
+        baseline_issue_items: issue_items,
+    };
+
+    Ok((report, plan))
+}
+
+fn execute_planned_clean_inner(
+    mut index: Option<&mut VolumeIndex>,
+    plan: PendingCleanPlan,
+    verify_overrides: bool,
+    mut on_delete: impl FnMut(TargetIdentity),
+) -> Result<CleanReport, String> {
+    let start_time = Instant::now();
+    if verify_overrides {
+        let current_overrides = crate::rule_overrides::load_overrides_from(&plan.audit_db_path)?;
+        if compute_overrides_digest(&current_overrides) != plan.overrides_digest {
+            return Err(String::from(
+                "Cleaner rules or overrides changed after the Dry-Run Preview. Run a fresh Dry-Run Preview before executing.",
+            ));
+        }
+    }
+
+    let active_procs = running_process_names();
+    let mft_path_lookup = index.as_deref().map(MftPathLookup::new);
+
+    let mut rule_summaries: Vec<RuleCleanSummary> = plan
+        .rule_baselines
+        .iter()
+        .map(|baseline| RuleCleanSummary {
+            rule_id: baseline.rule_id.clone(),
+            rule_name: baseline.rule_name.clone(),
+            category: baseline.category.clone(),
+            matched_files: 0,
+            bytes_targeted: 0,
+            bytes_freed: 0,
+            skipped_locked: 0,
+            failed: 0,
+            blocked_safelist: baseline.blocked_safelist,
+            identity_verified: 0,
+            identity_mismatches: baseline.identity_mismatches,
+            skipped_filtered: baseline.skipped_filtered,
+        })
+        .collect();
+
+    let mut sample_items = Vec::new();
+    let mut issue_items = plan.baseline_issue_items;
+
+    for (rule_idx, expanded) in &plan.flush_dns_targets {
+        let summary = &mut rule_summaries[*rule_idx];
+        if let Err(error) = flush_dns_resolver_cache() {
+            summary.failed += 1;
+            if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                issue_items.push(CleanCandidateItem {
+                    rule_id: summary.rule_id.clone(),
+                    rule_name: summary.rule_name.clone(),
+                    path: expanded.clone(),
+                    size_bytes: 0,
+                    action: String::from("flush_dns"),
+                    status: format!("ERROR: {error}"),
+                });
+            }
+        }
+    }
+
+    for vacuum in &plan.planned_vacuums {
+        let summary = &mut rule_summaries[vacuum.rule_idx];
+        execute_planned_vacuum(
+            vacuum,
+            &active_procs,
+            summary,
+            &mut sample_items,
+            &mut issue_items,
+        );
+    }
+
+    for file in &plan.planned_files {
+        let summary = &mut rule_summaries[file.rule_idx];
+        let file_str = file.path.to_string_lossy().into_owned();
+        if is_safelisted_path(&file_str) {
+            summary.blocked_safelist += 1;
+            continue;
+        }
+
+        let handle = match VerifiedDeletion::open(&file.path, &file.entry, is_safelisted_path) {
+            Ok(handle) => {
+                summary.identity_verified += 1;
+                handle
+            }
+            Err(error) => {
+                let status = verification_failure(error, summary);
+                push_deletion_issue(
+                    summary,
+                    &mut issue_items,
+                    file_str,
+                    file.size_bytes,
+                    "delete",
+                    status,
+                );
+                continue;
+            }
+        };
+
+        if let (Some(idx_mut), Some(path_lookup)) = (index.as_deref_mut(), mft_path_lookup.as_ref())
+        {
+            let canon = canonicalize_win_path(&file_str);
+            if let Some(node_idx) = path_lookup.find_node(idx_mut, &canon) {
+                if let Some(node) = idx_mut.nodes.get_mut(node_idx) {
+                    node.flags |= NODE_FLAG_JUNK;
+                }
+            }
+        }
+
+        summary.matched_files += 1;
+        summary.bytes_targeted = summary.bytes_targeted.saturating_add(file.size_bytes);
+        let status = match handle.delete() {
+            Ok(()) => {
+                summary.bytes_freed = summary.bytes_freed.saturating_add(file.size_bytes);
+                on_delete(file.entry.identity);
+                String::from("DELETED")
+            }
+            Err(error) => deletion_failure(error, summary),
+        };
+        let item = CleanCandidateItem {
+            rule_id: summary.rule_id.clone(),
+            rule_name: summary.rule_name.clone(),
+            path: file_str,
+            size_bytes: file.size_bytes,
+            action: String::from("delete"),
+            status,
+        };
+        if item.status != "DELETED" && issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+            issue_items.push(item.clone());
+        }
+        if sample_items.len() < 120 {
+            sample_items.push(item);
+        }
+    }
+
+    for dir in &plan.planned_dirs {
+        let summary = &mut rule_summaries[dir.rule_idx];
+        let dir_str = dir.path.to_string_lossy().into_owned();
+        if is_safelisted_path(&dir_str) {
+            summary.blocked_safelist += 1;
+            continue;
+        }
+        let handle = match VerifiedDeletion::open(&dir.path, &dir.entry, is_safelisted_path) {
+            Ok(handle) => {
+                summary.identity_verified += 1;
+                handle
+            }
+            Err(error) => {
+                let status = verification_failure(error, summary);
+                push_deletion_issue(summary, &mut issue_items, dir_str, 0, "rmdir", status);
+                continue;
+            }
+        };
+
+        match handle.delete() {
+            Ok(()) => on_delete(dir.entry.identity),
+            Err(error) => {
+                let status = deletion_failure(error, summary);
+                push_deletion_issue(summary, &mut issue_items, dir_str, 0, "rmdir", status);
+            }
+        }
+    }
+
+    let mut total_matched_files: u64 = 0;
+    let mut total_bytes_targeted: u64 = 0;
+    let mut total_bytes_freed: u64 = 0;
+    let mut total_skipped_locked: u64 = 0;
+    let mut total_failed: u64 = 0;
+    let mut total_blocked_safelist: u64 = 0;
+    let mut total_identity_verified: u64 = 0;
+    let mut total_identity_mismatches: u64 = 0;
+    let mut total_skipped_filtered: u64 = 0;
+
+    for summary in &rule_summaries {
         total_matched_files += summary.matched_files;
         total_bytes_targeted += summary.bytes_targeted;
         total_bytes_freed += summary.bytes_freed;
@@ -969,14 +1411,12 @@ pub fn run_cleaner(
         total_identity_verified += summary.identity_verified;
         total_identity_mismatches += summary.identity_mismatches;
         total_skipped_filtered += summary.skipped_filtered;
-        rule_summaries.push(summary);
     }
 
     let elapsed_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let audit_path = override_path;
-
     let mut report = CleanReport {
-        dry_run: !options.execute,
+        dry_run: false,
+        plan_token: None,
         total_matched_files,
         total_bytes_targeted,
         total_bytes_freed,
@@ -987,13 +1427,13 @@ pub fn run_cleaner(
         total_identity_mismatches,
         total_skipped_filtered,
         elapsed_ms,
-        audit_log_path: audit_path.to_string_lossy().into_owned(),
+        audit_log_path: plan.audit_db_path.to_string_lossy().into_owned(),
         rules: rule_summaries,
         sample_items,
         issue_items,
     };
 
-    if let Err(err) = record_audit_log(&audit_path, &report) {
+    if let Err(err) = record_audit_log(&plan.audit_db_path, &report) {
         report.audit_log_path = format!("audit_log_skipped ({err})");
     }
 
@@ -1038,18 +1478,18 @@ struct RuleAccounting<'a> {
     issue_items: &'a mut Vec<CleanCandidateItem>,
 }
 
-fn evaluate_vacuum_target(
+fn preview_vacuum_target(
     rule: &CleanerRule,
+    rule_idx: usize,
     target: &CleanerTarget,
     db_path: &Path,
     active_procs: &HashSet<String>,
-    execute: bool,
     identity: IdentitySnapshot,
     accounting: &mut RuleAccounting<'_>,
-) {
+) -> Option<PlannedVacuumTarget> {
     let path_str = db_path.to_string_lossy().into_owned();
     if is_safelisted_path(&path_str) || !db_path.is_file() {
-        return;
+        return None;
     }
 
     if let Some(ref proc_name) = target.process_guard {
@@ -1063,102 +1503,167 @@ fn evaluate_vacuum_target(
                 action: String::from("vacuum"),
                 status: format!("SKIPPED_ACTIVE_PROCESS ({proc_name})"),
             };
-            accounting.issue_items.push(item.clone());
+            if accounting.issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                accounting.issue_items.push(item.clone());
+            }
             if accounting.sample_items.len() < 120 {
                 accounting.sample_items.push(item);
             }
-            return;
+            return None;
         }
     }
 
-    // Pre-operation target identity verification applies to in-place database compaction too.
-    let rejection = match identity.expected {
-        Some(expected) => match verify_path_identity(db_path, expected) {
-            IdentityVerdict::Verified => {
-                accounting.summary.identity_verified += 1;
-                None
-            }
-            IdentityVerdict::Changed { expected, observed } => Some(format!(
-                "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"
-            )),
-            IdentityVerdict::Unavailable(reason) => {
-                Some(format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"))
-            }
-        },
-        None if identity.scanned => Some(String::from(
-            "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
-        )),
-        None => match verify_path_available(db_path) {
-            IdentityVerdict::Verified => {
-                accounting.summary.identity_verified += 1;
-                None
-            }
-            IdentityVerdict::Unavailable(reason) => {
-                Some(format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"))
-            }
-            IdentityVerdict::Changed { expected, observed } => Some(format!(
-                "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"
-            )),
-        },
-    };
-    if let Some(status) = rejection {
-        accounting.summary.identity_mismatches += 1;
-        let item = CleanCandidateItem {
-            rule_id: rule.id.clone(),
-            rule_name: rule.name.clone(),
-            path: path_str,
-            size_bytes: std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0),
-            action: String::from("vacuum"),
-            status,
-        };
-        accounting.issue_items.push(item.clone());
-        if accounting.sample_items.len() < 120 {
-            accounting.sample_items.push(item);
+    let expected_identity = match resolve_target_identity(db_path, identity.expected, identity.scanned)
+    {
+        Ok(id) => {
+            accounting.summary.identity_verified += 1;
+            id
         }
-        return;
-    }
+        Err((_, status)) => {
+            accounting.summary.identity_mismatches += 1;
+            let item = CleanCandidateItem {
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                path: path_str,
+                size_bytes: std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0),
+                action: String::from("vacuum"),
+                status,
+            };
+            if accounting.issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                accounting.issue_items.push(item.clone());
+            }
+            if accounting.sample_items.len() < 120 {
+                accounting.sample_items.push(item);
+            }
+            return None;
+        }
+    };
 
     let before_size = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     accounting.summary.matched_files += 1;
-
-    let status = if !execute {
-        String::from("DRY_RUN_VACUUM_READY")
-    } else {
-        match Connection::open(db_path).and_then(|conn| conn.execute_batch("VACUUM;")) {
-            Ok(()) => {
-                let after_size = std::fs::metadata(db_path)
-                    .map(|m| m.len())
-                    .unwrap_or(before_size);
-                let saved = before_size.saturating_sub(after_size);
-                accounting.summary.bytes_targeted =
-                    accounting.summary.bytes_targeted.saturating_add(saved);
-                accounting.summary.bytes_freed =
-                    accounting.summary.bytes_freed.saturating_add(saved);
-                String::from("VACUUMED")
-            }
-            Err(err) => {
-                accounting.summary.skipped_locked += 1;
-                format!("SKIPPED_SQLITE_LOCKED (database or application is in use: {err})")
-            }
-        }
-    };
-
     let item = CleanCandidateItem {
         rule_id: rule.id.clone(),
         rule_name: rule.name.clone(),
         path: path_str,
         size_bytes: before_size,
         action: String::from("vacuum"),
-        status,
+        status: String::from("DRY_RUN_VACUUM_READY"),
     };
-    if item.status.starts_with("SKIPPED_SQLITE_LOCKED") {
-        accounting.issue_items.push(item.clone());
-    }
     if accounting.sample_items.len() < 120 {
         accounting.sample_items.push(item);
     }
+
+    Some(PlannedVacuumTarget {
+        rule_idx,
+        path: db_path.to_path_buf(),
+        process_guard: target.process_guard.clone(),
+        expected_identity,
+    })
 }
 
+fn execute_planned_vacuum(
+    vacuum: &PlannedVacuumTarget,
+    active_procs: &HashSet<String>,
+    summary: &mut RuleCleanSummary,
+    sample_items: &mut Vec<CleanCandidateItem>,
+    issue_items: &mut Vec<CleanCandidateItem>,
+) {
+    let path_str = vacuum.path.to_string_lossy().into_owned();
+    if is_safelisted_path(&path_str) {
+        summary.blocked_safelist += 1;
+        return;
+    }
+
+    if let Some(ref proc_name) = vacuum.process_guard {
+        if active_procs.contains(&proc_name.to_ascii_lowercase()) {
+            summary.skipped_locked += 1;
+            let item = CleanCandidateItem {
+                rule_id: summary.rule_id.clone(),
+                rule_name: summary.rule_name.clone(),
+                path: path_str,
+                size_bytes: 0,
+                action: String::from("vacuum"),
+                status: format!("SKIPPED_ACTIVE_PROCESS ({proc_name})"),
+            };
+            if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                issue_items.push(item.clone());
+            }
+            if sample_items.len() < 120 {
+                sample_items.push(item);
+            }
+            return;
+        }
+    }
+
+    match verify_path_identity(&vacuum.path, vacuum.expected_identity) {
+        IdentityVerdict::Verified => summary.identity_verified += 1,
+        IdentityVerdict::Changed { expected, observed } => {
+            summary.identity_mismatches += 1;
+            if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                issue_items.push(CleanCandidateItem {
+                    rule_id: summary.rule_id.clone(),
+                    rule_name: summary.rule_name.clone(),
+                    path: path_str,
+                    size_bytes: std::fs::metadata(&vacuum.path).map(|m| m.len()).unwrap_or(0),
+                    action: String::from("vacuum"),
+                    status: format!("SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"),
+                });
+            }
+            return;
+        }
+        IdentityVerdict::Unavailable(reason) => {
+            summary.identity_mismatches += 1;
+            if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                issue_items.push(CleanCandidateItem {
+                    rule_id: summary.rule_id.clone(),
+                    rule_name: summary.rule_name.clone(),
+                    path: path_str,
+                    size_bytes: 0,
+                    action: String::from("vacuum"),
+                    status: format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
+                });
+            }
+            return;
+        }
+    }
+
+    let before_size = std::fs::metadata(&vacuum.path).map(|m| m.len()).unwrap_or(0);
+    summary.matched_files += 1;
+    let status = match Connection::open(&vacuum.path).and_then(|conn| conn.execute_batch("VACUUM;")) {
+        Ok(()) => {
+            let after_size = std::fs::metadata(&vacuum.path)
+                .map(|m| m.len())
+                .unwrap_or(before_size);
+            let saved = before_size.saturating_sub(after_size);
+            summary.bytes_targeted = summary.bytes_targeted.saturating_add(saved);
+            summary.bytes_freed = summary.bytes_freed.saturating_add(saved);
+            String::from("VACUUMED")
+        }
+        Err(err) => {
+            summary.skipped_locked += 1;
+            format!("SKIPPED_SQLITE_LOCKED (database or application is in use: {err})")
+        }
+    };
+
+    let item = CleanCandidateItem {
+        rule_id: summary.rule_id.clone(),
+        rule_name: summary.rule_name.clone(),
+        path: path_str,
+        size_bytes: before_size,
+        action: String::from("vacuum"),
+        status,
+    };
+    if item.status.starts_with("SKIPPED_SQLITE_LOCKED")
+        && issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES
+    {
+        issue_items.push(item.clone());
+    }
+    if sample_items.len() < 120 {
+        sample_items.push(item);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_target_entries(
     root: &Path,
     glob: Option<&str>,
@@ -1167,6 +1672,8 @@ fn collect_target_entries(
     files_out: &mut Vec<PathBuf>,
     dirs_out: &mut Vec<PathBuf>,
     summary: &mut RuleCleanSummary,
+    issue_items: &mut Vec<CleanCandidateItem>,
+    rule: &CleanerRule,
 ) {
     if root.is_file() {
         let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1185,8 +1692,26 @@ fn collect_target_entries(
             continue;
         }
 
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    summary.skipped_locked += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                    issue_items.push(CleanCandidateItem {
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
+                        path: dir_str.into_owned(),
+                        size_bytes: 0,
+                        action: String::from("scan_dir"),
+                        status: format!("ERROR: {err}"),
+                    });
+                }
+                continue;
+            }
         };
 
         for entry_res in entries {
@@ -1218,55 +1743,52 @@ fn collect_target_entries(
     }
 }
 
-enum DeleteOutcome {
-    Deleted,
-    ScheduledReboot,
-    SkippedLocked,
-    Failed(String),
+fn deletion_is_locked(error: &windows::core::Error) -> bool {
+    error.code() == ERROR_SHARING_VIOLATION.to_hresult()
+        || error.code() == ERROR_LOCK_VIOLATION.to_hresult()
 }
 
-fn delete_file_win32(path: &Path, schedule_on_reboot: bool) -> DeleteOutcome {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    match unsafe { DeleteFileW(PCWSTR::from_raw(wide.as_ptr())) } {
-        Ok(()) => DeleteOutcome::Deleted,
-        Err(err) => {
-            let code = err.code().0 as u32;
-            let sharing_hresult = ERROR_SHARING_VIOLATION.to_hresult().0 as u32;
-            if code == sharing_hresult || code == ERROR_SHARING_VIOLATION.0 {
-                if schedule_on_reboot
-                    && unsafe {
-                        MoveFileExW(
-                            PCWSTR::from_raw(wide.as_ptr()),
-                            PCWSTR::null(),
-                            MOVEFILE_DELAY_UNTIL_REBOOT,
-                        )
-                    }
-                    .is_ok()
-                {
-                    return DeleteOutcome::ScheduledReboot;
-                }
-                DeleteOutcome::SkippedLocked
-            } else {
-                DeleteOutcome::Failed(err.to_string())
-            }
-        }
+fn verification_failure(error: DeletionError, summary: &mut RuleCleanSummary) -> String {
+    if matches!(&error, DeletionError::Windows(source) if deletion_is_locked(source)) {
+        summary.skipped_locked += 1;
+        format!("SKIPPED_LOCKED ({error})")
+    } else {
+        summary.identity_mismatches += 1;
+        identity_skip(error)
     }
 }
 
-fn remove_empty_dir_win32(path: &Path) -> bool {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe { RemoveDirectoryW(PCWSTR::from_raw(wide.as_ptr())) }.is_ok()
+fn deletion_failure(error: windows::core::Error, summary: &mut RuleCleanSummary) -> String {
+    if deletion_is_locked(&error) {
+        summary.skipped_locked += 1;
+        format!("SKIPPED_LOCKED ({error})")
+    } else if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() {
+        summary.skipped_filtered += 1;
+        String::from("SKIPPED_NOT_EMPTY")
+    } else {
+        summary.failed += 1;
+        format!("SKIPPED_DELETE_FAILED ({error})")
+    }
+}
+
+fn push_deletion_issue(
+    summary: &RuleCleanSummary,
+    issues: &mut Vec<CleanCandidateItem>,
+    path: String,
+    size_bytes: u64,
+    action: &str,
+    status: String,
+) {
+    if issues.len() < MAX_RECORDED_IDENTITY_ISSUES {
+        issues.push(CleanCandidateItem {
+            rule_id: summary.rule_id.clone(),
+            rule_name: summary.rule_name.clone(),
+            path,
+            size_bytes,
+            action: String::from(action),
+            status,
+        });
+    }
 }
 
 pub(crate) fn resolve_audit_db_path(custom: Option<&str>) -> PathBuf {
@@ -1276,9 +1798,14 @@ pub(crate) fn resolve_audit_db_path(custom: Option<&str>) -> PathBuf {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(local_app).join(APP_NAME);
         let _ = std::fs::create_dir_all(&dir);
-        return dir.join("audit_history.sqlite");
     }
-    std::env::temp_dir().join("coreclean_audit_history.sqlite")
+    default_audit_db_path()
+}
+
+pub(crate) fn default_audit_db_path() -> PathBuf {
+    std::env::var("LOCALAPPDATA")
+        .map(|local| PathBuf::from(local).join(APP_NAME).join("audit_history.sqlite"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("coreclean_audit_history.sqlite"))
 }
 
 /// Adds a missing audit-log column to databases created by earlier builds.
@@ -1303,14 +1830,45 @@ fn ensure_audit_column(conn: &Connection, column: &str, definition: &str) -> Res
     .map_err(|err| format!("Failed to upgrade SQLite audit schema with '{column}': {err}"))
 }
 
-fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed to create SQLite audit directory: {err}"))?;
-    }
+const AUDIT_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
+const AUDIT_RETAIN_RUNS: i64 = 500;
+const AUDIT_PARENT_BATCH: i64 = 50;
+const AUDIT_CHILD_BATCH: i64 = 512;
+const AUDIT_HISTORY_SQL: &str = "SELECT id, timestamp_unix, dry_run, matched_files, bytes_targeted,
+            bytes_freed, skipped_locked, failed_items, blocked_safelist,
+            identity_verified, identity_mismatches, skipped_filtered, elapsed_ms,
+            (SELECT COUNT(*) FROM clean_audit_items INDEXED BY idx_clean_audit_items_audit_id
+             WHERE audit_id = clean_audit_log.id)
+     FROM clean_audit_log ORDER BY id DESC LIMIT 50";
+const AUDIT_DETAILS_SQL: &str =
+    "SELECT rule_id, path, action, status, size_bytes
+     FROM clean_audit_items INDEXED BY idx_clean_audit_items_audit_id WHERE audit_id = ?1 ORDER BY id";
+
+fn open_audit_db(db_path: &Path) -> Result<Connection, String> {
     let mut conn = Connection::open(db_path)
         .map_err(|err| format!("Failed to open SQLite audit database: {err}"))?;
+    let migrated: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index'
+                        AND name = 'idx_clean_audit_items_audit_id'
+                        AND tbl_name = 'clean_audit_items')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed to check SQLite audit migration: {err}"))?;
+    if !migrated {
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("Failed to begin SQLite audit migration: {err}"))?;
+        initialize_audit_schema(&transaction)?;
+        transaction
+            .commit()
+            .map_err(|err| format!("Failed to commit SQLite audit migration: {err}"))?;
+    }
+    Ok(conn)
+}
 
+fn initialize_audit_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS clean_audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1334,7 +1892,7 @@ fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> 
         ("identity_mismatches", "INTEGER NOT NULL DEFAULT 0"),
         ("skipped_filtered", "INTEGER NOT NULL DEFAULT 0"),
     ] {
-        ensure_audit_column(&conn, column, definition)?;
+        ensure_audit_column(conn, column, definition)?;
     }
 
     conn.execute_batch(
@@ -1350,13 +1908,74 @@ fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> 
     )
     .map_err(|err| format!("Failed to initialize SQLite audit item schema: {err}"))?;
 
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0);
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_clean_audit_items_audit_id ON clean_audit_items(audit_id);",
+    )
+    .map_err(|err| format!("Failed to create the SQLite audit item index: {err}"))?;
+    Ok(())
+}
 
+fn prune_audit_entries(transaction: &Transaction<'_>, now_unix: i64) -> rusqlite::Result<()> {
+    let cutoff = now_unix.saturating_sub(AUDIT_RETENTION_SECONDS);
+    let oldest_retained_id: i64 = transaction.query_row(
+        "SELECT COALESCE((SELECT id FROM clean_audit_log WHERE timestamp_unix > ?1
+                         ORDER BY id DESC LIMIT 1 OFFSET ?2), 0)",
+        params![cutoff, AUDIT_RETAIN_RUNS - 1],
+        |row| row.get(0),
+    )?;
+    let mut select_runs = transaction.prepare(
+        "SELECT id FROM clean_audit_log WHERE id < ?1 OR timestamp_unix <= ?2 ORDER BY id LIMIT ?3",
+    )?;
+    let mut delete_items = transaction.prepare(
+        "DELETE FROM clean_audit_items WHERE id IN
+         (SELECT id FROM clean_audit_items WHERE audit_id = ?1 ORDER BY id LIMIT ?2)",
+    )?;
+    let mut delete_run = transaction.prepare("DELETE FROM clean_audit_log WHERE id = ?1")?;
+    loop {
+        let ids = select_runs
+            .query_map(
+                params![oldest_retained_id, cutoff, AUDIT_PARENT_BATCH],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            while delete_items.execute(params![id, AUDIT_CHILD_BATCH])? as i64 == AUDIT_CHILD_BATCH
+            {
+            }
+            delete_run.execute([id])?;
+        }
+    }
+}
+
+/// Applies retention to the current user's audit database without opening the UI.
+pub fn maintain_audit_history() -> Result<(), String> {
+    let path = resolve_audit_db_path(None);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut conn = open_audit_db(&path)?;
     let transaction = conn
-        .transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("Failed to begin audit retention: {err}"))?;
+    prune_audit_entries(&transaction, crate::health::unix_now())
+        .map_err(|err| format!("Failed to prune SQLite audit history: {err}"))?;
+    transaction
+        .commit()
+        .map_err(|err| format!("Failed to commit audit retention: {err}"))
+}
+
+fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create SQLite audit directory: {err}"))?;
+    }
+    let mut conn = open_audit_db(db_path)?;
+    let now_unix = crate::health::unix_now();
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("Failed to begin SQLite audit transaction: {err}"))?;
     transaction
         .execute(
@@ -1405,6 +2024,8 @@ fn record_audit_log(db_path: &Path, report: &CleanReport) -> Result<(), String> 
                 .map_err(|err| format!("Failed to record skipped cleaner item: {err}"))?;
         }
     }
+    prune_audit_entries(&transaction, now_unix)
+        .map_err(|err| format!("Failed to prune SQLite audit history: {err}"))?;
     transaction
         .commit()
         .map_err(|err| format!("Failed to commit SQLite audit entry: {err}"))?;
@@ -1421,67 +2042,9 @@ fn read_audit_history_from(db_path: &Path) -> Result<Vec<AuditHistoryEntry>, Str
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let conn = Connection::open(db_path)
-        .map_err(|err| format!("Failed to open SQLite audit database: {err}"))?;
-    let has_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table' AND name = 'clean_audit_log'
-            )",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|err| format!("Failed to check SQLite audit history: {err}"))?;
-    if !has_table {
-        return Ok(Vec::new());
-    }
-    let audit_columns = {
-        let mut statement = conn
-            .prepare("PRAGMA table_info(clean_audit_log)")
-            .map_err(|err| format!("Failed to inspect SQLite audit history schema: {err}"))?;
-        let names = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|err| format!("Failed to inspect SQLite audit history columns: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("Failed to read SQLite audit history columns: {err}"))?;
-        names
-    };
-    let audit_column = |name: &'static str| -> &'static str {
-        if audit_columns.iter().any(|column| column == name) {
-            name
-        } else {
-            "0"
-        }
-    };
-    let has_items_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table' AND name = 'clean_audit_items'
-            )",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|err| format!("Failed to inspect SQLite audit item history: {err}"))?;
-    let failed_column = audit_column("failed_items");
-    let identity_verified_column = audit_column("identity_verified");
-    let identity_mismatches_column = audit_column("identity_mismatches");
-    let skipped_filtered_column = audit_column("skipped_filtered");
-    let issue_count_column = if has_items_table {
-        "(SELECT COUNT(*) FROM clean_audit_items WHERE audit_id = clean_audit_log.id)"
-    } else {
-        "0"
-    };
-    let query = format!(
-        "SELECT id, timestamp_unix, dry_run, matched_files, bytes_targeted,
-                bytes_freed, skipped_locked, {failed_column}, blocked_safelist,
-                {identity_verified_column}, {identity_mismatches_column},
-                {skipped_filtered_column}, elapsed_ms, {issue_count_column}
-         FROM clean_audit_log ORDER BY id DESC LIMIT 50"
-    );
+    let conn = open_audit_db(db_path)?;
     let mut statement = conn
-        .prepare(&query)
+        .prepare(AUDIT_HISTORY_SQL)
         .map_err(|err| format!("Failed to prepare SQLite audit history query: {err}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -1522,26 +2085,9 @@ fn read_audit_issue_items_from(
     if !db_path.exists() {
         return Ok(Vec::new());
     }
-    let conn = Connection::open(db_path)
-        .map_err(|err| format!("Failed to open SQLite audit database: {err}"))?;
-    let has_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table' AND name = 'clean_audit_items'
-            )",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|err| format!("Failed to inspect SQLite audit item table: {err}"))?;
-    if !has_table {
-        return Ok(Vec::new());
-    }
+    let conn = open_audit_db(db_path)?;
     let mut statement = conn
-        .prepare(
-            "SELECT rule_id, path, action, status, size_bytes
-             FROM clean_audit_items WHERE audit_id = ?1 ORDER BY id",
-        )
+        .prepare(AUDIT_DETAILS_SQL)
         .map_err(|err| format!("Failed to prepare SQLite audit item query: {err}"))?;
     let rows = statement
         .query_map([audit_id], |row| {
@@ -1562,6 +2108,244 @@ fn read_audit_issue_items_from(
 mod tests {
     use super::*;
     use crate::mft::{FileNode, NODE_FLAG_DIR, NODE_FLAG_IN_USE};
+
+    struct VerificationSandbox(PathBuf);
+
+    impl VerificationSandbox {
+        fn new(tag: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let base = std::env::temp_dir();
+            assert!(base.is_absolute());
+            let path = base.join(format!(
+                "coreclean_verify_{stamp}_{}_{tag}",
+                std::process::id()
+            ));
+            assert_eq!(path.parent(), Some(base.as_path()));
+            std::fs::create_dir(&path).expect("create isolated verification sandbox");
+            Self(path)
+        }
+    }
+
+    impl Drop for VerificationSandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn handle_deletion_skips_a_file_whose_parent_was_renamed_after_preview() {
+        let sandbox = VerificationSandbox::new("renamed_parent");
+        let original = sandbox.0.join("original");
+        let moved = sandbox.0.join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let file = original.join("target.bin");
+        std::fs::write(&file, b"keep").unwrap();
+        let preview = snapshot_deletion(&file, DeletionKind::File, None, false).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        assert!(VerifiedDeletion::open(&file, &preview, is_safelisted_path).is_err());
+        assert!(
+            VerifiedDeletion::open(&moved.join("target.bin"), &preview, is_safelisted_path)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(moved.join("target.bin")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn handle_deletion_rejects_a_reparse_entry_and_an_intermediate_junction() {
+        use std::os::windows::process::CommandExt;
+        let sandbox = VerificationSandbox::new("reparse");
+        let real = sandbox.0.join("real");
+        let link = sandbox.0.join("junction");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("target.bin");
+        std::fs::write(&target, b"keep").unwrap();
+        let preview = snapshot_deletion(&target, DeletionKind::File, None, false).unwrap();
+        let junction = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .creation_flags(0x08000000)
+            .output()
+            .unwrap();
+        assert!(
+            junction.status.success(),
+            "{}",
+            String::from_utf8_lossy(&junction.stderr)
+        );
+        assert!(preview_deletion_entry(&link).is_err());
+        assert!(preview_deletion_entry(&link.join("target.bin")).is_err());
+        assert!(
+            VerifiedDeletion::open(&link.join("target.bin"), &preview, is_safelisted_path).is_err()
+        );
+        assert_eq!(std::fs::read(target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn handle_deletion_leaves_a_directory_that_became_nonempty_after_preview() {
+        let sandbox = VerificationSandbox::new("nonempty");
+        let directory = sandbox.0.join("empty-at-preview");
+        std::fs::create_dir(&directory).unwrap();
+        let preview = snapshot_deletion(&directory, DeletionKind::Directory, None, false).unwrap();
+        let late_file = directory.join("new.bin");
+        std::fs::write(&late_file, b"new").unwrap();
+        let handle = VerifiedDeletion::open(&directory, &preview, is_safelisted_path).unwrap();
+        assert_eq!(
+            handle.delete().unwrap_err().code(),
+            ERROR_DIR_NOT_EMPTY.to_hresult()
+        );
+        assert_eq!(std::fs::read(&late_file).unwrap(), b"new");
+        std::fs::remove_file(late_file).unwrap();
+        VerifiedDeletion::open(&directory, &preview, is_safelisted_path)
+            .unwrap()
+            .delete()
+            .unwrap();
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn retrying_a_locked_target_rechecks_its_identity() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let sandbox = VerificationSandbox::new("locked");
+        let target = sandbox.0.join("target.bin");
+        std::fs::write(&target, b"old").unwrap();
+        let preview = snapshot_deletion(&target, DeletionKind::File, None, false).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        assert!(matches!(
+            VerifiedDeletion::open(&target, &preview, is_safelisted_path),
+            Err(DeletionError::Windows(ref error)) if deletion_is_locked(error)
+        ));
+        drop(locked);
+        std::fs::rename(&target, sandbox.0.join("original.bin")).unwrap();
+        std::fs::write(&target, b"replacement").unwrap();
+        assert!(matches!(
+            VerifiedDeletion::open(&target, &preview, is_safelisted_path),
+            Err(DeletionError::Changed(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+    }
+
+    fn seed_audit_history(conn: &Connection, count: i64, now: i64) {
+        conn.execute(
+            "WITH RECURSIVE runs(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM runs WHERE id < ?1)
+             INSERT INTO clean_audit_log
+             (id, timestamp_unix, app_version, dry_run, matched_files, bytes_targeted, bytes_freed,
+              skipped_locked, blocked_safelist, elapsed_ms)
+             SELECT id, ?2, '1.0.0', 0, 1, 16, 0, 1, 0, 1 FROM runs",
+            params![count, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clean_audit_items (audit_id, rule_id, path, action, status, size_bytes)
+             SELECT id, 'fixture', 'fixture.bin', 'delete', 'SKIPPED_LOCKED', 16 FROM clean_audit_log",
+            [],
+        ).unwrap();
+    }
+
+    #[test]
+    fn history_and_details_migrate_legacy_reads_and_use_the_audit_item_index() {
+        let sandbox = VerificationSandbox::new("audit_read");
+        let db = sandbox.0.join("legacy.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        initialize_audit_schema(&conn).unwrap();
+        seed_audit_history(&conn, 3, 1_700_000_000);
+        conn.execute_batch(
+            "DROP INDEX idx_clean_audit_items_audit_id;
+                            ALTER TABLE clean_audit_log DROP COLUMN identity_verified;",
+        )
+        .unwrap();
+        assert_eq!(read_audit_history_from(&db).unwrap()[0].issue_count, 1);
+        conn.execute_batch("DROP INDEX idx_clean_audit_items_audit_id;")
+            .unwrap();
+        assert_eq!(read_audit_issue_items_from(&db, 1).unwrap().len(), 1);
+        assert_eq!(read_audit_history_from(&db).unwrap().len(), 3);
+
+        let conn = Connection::open(&db).unwrap();
+        for (sql, bindings) in [
+            (AUDIT_HISTORY_SQL, &[][..]),
+            (AUDIT_DETAILS_SQL, &[1_i64][..]),
+        ] {
+            let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan = statement
+                .query_map(rusqlite::params_from_iter(bindings), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH clean_audit_items")
+                        && line.contains("idx_clean_audit_items_audit_id")),
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("SCAN clean_audit_items")),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_prunes_old_and_excess_runs_atomically_without_orphaning_items() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize_audit_schema(&conn).unwrap();
+        let now = 1_800_000_000;
+        seed_audit_history(&conn, 610, now);
+        conn.execute(
+            "UPDATE clean_audit_log SET timestamp_unix = ?1 WHERE id IN (2, 610)",
+            [now - AUDIT_RETENTION_SECONDS],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO clean_audit_items (audit_id, rule_id, path, action, status, size_bytes)
+             SELECT 1, rule_id, path, action, status, size_bytes FROM clean_audit_items;
+             CREATE TABLE volume_usage_snapshots (marker INTEGER);
+             INSERT INTO volume_usage_snapshots VALUES (7);
+             CREATE TRIGGER abort_second_batch BEFORE DELETE ON clean_audit_log
+             WHEN OLD.id = 51 BEGIN SELECT RAISE(ABORT, 'verify rollback'); END;",
+        )
+        .unwrap();
+        {
+            let transaction = conn.transaction().unwrap();
+            assert!(prune_audit_entries(&transaction, now).is_err());
+        }
+        let count =
+            |db: &Connection, sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM clean_audit_log"), 610);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM clean_audit_items WHERE audit_id = 1"
+            ),
+            611
+        );
+        conn.execute_batch("DROP TRIGGER abort_second_batch;")
+            .unwrap();
+        let transaction = conn.transaction().unwrap();
+        prune_audit_entries(&transaction, now).unwrap();
+        transaction.commit().unwrap();
+        assert_eq!(count(&conn, "SELECT count(*) FROM clean_audit_log"), 500);
+        assert_eq!(count(&conn, "SELECT max(id) FROM clean_audit_log"), 609);
+        assert_eq!(count(&conn, "SELECT min(id) FROM clean_audit_log"), 110);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM clean_audit_items
+                                  WHERE audit_id NOT IN (SELECT id FROM clean_audit_log)"
+            ),
+            0
+        );
+        assert_eq!(count(&conn, "SELECT marker FROM volume_usage_snapshots"), 7);
+    }
 
     #[test]
     fn mft_path_lookup_matches_segments_without_a_per_node_path_cache() {
@@ -1783,6 +2567,7 @@ mod tests {
 
         let report = CleanReport {
             dry_run: false,
+            plan_token: None,
             total_matched_files: 1,
             total_bytes_targeted: 1024,
             total_bytes_freed: 0,
@@ -1881,7 +2666,10 @@ targets = [
         // 2. Explicit execute: true deletes f1 (*.bin), preserves f2 (*.txt), and records SQLite audit row
         let exec_opts = CleanOptions {
             execute: true,
-            custom_rules_toml: Some(custom_toml),
+            custom_rules_toml: Some(custom_toml.replace(
+                r#"{ path = "C:\\Windows\\System32", recursive = true }"#,
+                "",
+            )),
             audit_db_path: Some(audit_db.to_string_lossy().into_owned()),
             ..Default::default()
         };
@@ -2035,6 +2823,152 @@ targets = [
             .issue_items
             .iter()
             .any(|item| item.status.starts_with("SKIPPED_UNSCANNED_TARGET")));
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn planned_execute_ignores_new_files_and_rejects_swapped_identity_even_without_mft_index() {
+        let (sandbox, cache_dir) = identity_sandbox("toctou_no_index");
+        let original = cache_dir.join("original.bin");
+        let swapped = cache_dir.join("swapped.bin");
+        std::fs::write(&original, vec![0xAAu8; 512]).expect("write original");
+        std::fs::write(&swapped, vec![0xBBu8; 512]).expect("write swapped");
+        let audit_db = sandbox.join("audit.sqlite");
+
+        let preview_opts = CleanOptions {
+            execute: false,
+            custom_rules_toml: Some(identity_rules_toml(&cache_dir)),
+            audit_db_path: Some(audit_db.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (preview_report, plan) =
+            build_preview_and_plan(None, &preview_opts, true).expect("preview succeeds");
+        let token = preview_report
+            .plan_token
+            .clone()
+            .expect("preview emits plan token");
+        assert_eq!(preview_report.total_matched_files, 2);
+
+        // Between Dry-Run and Execute:
+        // 1) A brand-new file appears in the same target folder.
+        let late_comer = cache_dir.join("late_comer.bin");
+        std::fs::write(&late_comer, vec![0xCCu8; 512]).expect("write late comer");
+        // 2) `swapped.bin` is deleted and recreated with a different NTFS file identity.
+        std::fs::remove_file(&swapped).expect("remove swapped");
+        std::fs::write(&swapped, vec![0xDDu8; 512]).expect("recreate swapped");
+
+        let mut deleted = Vec::new();
+        let exec_report = execute_planned_clean(
+            None,
+            plan,
+            &ExecuteCleanOptions {
+                plan_token: token,
+                schedule_locked_on_reboot: false,
+            },
+            |identity| deleted.push(identity),
+        )
+        .expect("planned execute finishes");
+
+        assert!(!original.exists(), "unchanged planned target is deleted");
+        assert_eq!(deleted.len(), 1);
+        assert!(
+            late_comer.exists(),
+            "new file created after dry-run must never be touched"
+        );
+        assert!(
+            swapped.exists(),
+            "swapped file with changed NTFS identity must not be deleted even without MFT index"
+        );
+        assert_eq!(exec_report.total_bytes_freed, 512);
+        assert_eq!(exec_report.total_identity_verified, 1);
+        assert_eq!(exec_report.total_identity_mismatches, 1);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn planned_execute_rejects_wrong_token_and_modified_overrides() {
+        let (sandbox, cache_dir) = identity_sandbox("plan_binding");
+        let target = cache_dir.join("keep_safe.bin");
+        std::fs::write(&target, vec![0x22u8; 256]).expect("write target");
+        let audit_db = sandbox.join("audit.sqlite");
+
+        let preview_opts = CleanOptions {
+            execute: false,
+            custom_rules_toml: Some(identity_rules_toml(&cache_dir)),
+            audit_db_path: Some(audit_db.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (_, plan) = build_preview_and_plan(None, &preview_opts, true).expect("preview succeeds");
+
+        // Wrong token must fail before touching disk.
+        let wrong_token_err = execute_planned_clean(
+            None,
+            plan.clone(),
+            &ExecuteCleanOptions {
+                plan_token: String::from("forged-token"),
+                schedule_locked_on_reboot: false,
+            },
+            |_| panic!("a rejected plan must not report deletions"),
+        )
+        .expect_err("wrong plan token must fail");
+        assert!(wrong_token_err.contains("token"));
+        assert!(target.exists());
+
+        // Changing rule overrides after Dry-Run must invalidate the plan.
+        crate::rule_overrides::save_override_to(
+            &audit_db,
+            &RuleOverride {
+                rule_id: String::from("sandbox_identity"),
+                enabled: Some(false),
+                include: Vec::new(),
+                exclude: Vec::new(),
+                min_size_bytes: None,
+                max_size_bytes: None,
+                min_age_days: None,
+            },
+        )
+        .expect("save override");
+        let stale_override_err = execute_planned_clean(
+            None,
+            plan.clone(),
+            &ExecuteCleanOptions {
+                plan_token: plan.plan_token,
+                schedule_locked_on_reboot: false,
+            },
+            |_| panic!("a rejected plan must not report deletions"),
+        )
+        .expect_err("modified overrides must invalidate plan");
+        assert!(stale_override_err.contains("overrides changed"));
+        assert!(target.exists());
+
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn corrupted_override_db_fails_closed_instead_of_ignoring_exclusions() {
+        let (sandbox, cache_dir) = identity_sandbox("corrupt_db");
+        let target = cache_dir.join("sample.bin");
+        std::fs::write(&target, vec![0x33u8; 128]).expect("write target");
+        let corrupt_db = sandbox.join("corrupt.sqlite");
+        std::fs::write(&corrupt_db, b"not a valid sqlite database").expect("write corrupt db");
+
+        let err = run_cleaner(
+            None,
+            &CleanOptions {
+                execute: true,
+                custom_rules_toml: Some(identity_rules_toml(&cache_dir)),
+                audit_db_path: Some(corrupt_db.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect_err("corrupted override DB must fail closed");
+        assert!(
+            !err.is_empty(),
+            "error must propagate instead of silently dropping overrides"
+        );
+        assert!(target.exists());
 
         let _ = std::fs::remove_dir_all(&sandbox);
     }
