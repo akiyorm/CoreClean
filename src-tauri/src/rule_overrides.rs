@@ -116,7 +116,10 @@ impl RuleOverride {
                 ));
             }
         }
-        if self.min_age_days.is_some_and(|days| days > MAX_RULE_AGE_DAYS) {
+        if self
+            .min_age_days
+            .is_some_and(|days| days > MAX_RULE_AGE_DAYS)
+        {
             return Err(format!(
                 "Rule '{}' minimum age must not exceed {MAX_RULE_AGE_DAYS} days.",
                 self.rule_id

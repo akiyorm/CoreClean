@@ -23,7 +23,7 @@
           <div class="titlebar-brand" data-tauri-drag-region>
             <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
             <span class="brand-title" data-tauri-drag-region>CoreClean</span>
-            <span class="version-badge" data-tauri-drag-region>core1.0_.v2.26dc3-0240</span>
+            <span class="version-badge" data-tauri-drag-region>core1.0_.v3.26dc3-0413</span>
           </div>
 
           <div class="titlebar-scan-controls">
@@ -80,6 +80,73 @@
           </div>
 
           <div class="titlebar-right">
+            <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open settings and audit history" aria-label="Settings and audit history">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.5 1.2-1.5 2.6-1.8-.7a8.5 8.5 0 0 1-1.6.9l-.3 1.9h-3l-.3-1.9a8.5 8.5 0 0 1-1.6-.9l-1.8.7-1.5-2.6 1.5-1.2a8.5 8.5 0 0 1 0-1.9l-1.5-1.2 1.5-2.6 1.8.7a8.5 8.5 0 0 1 1.6-.9l.3-1.9h3l.3 1.9a8.5 8.5 0 0 1 1.6.9l1.8-.7 1.5 2.6-1.5 1.2a8.5 8.5 0 0 1 0 1.8Z"/></svg>
+            </button>
+            <div class="window-controls" role="group" aria-label="Window controls">
+              <button id="btn-window-minimize" type="button" title="Minimize" aria-label="Minimize window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+              <button id="btn-window-maximize" type="button" title="Maximize or restore" aria-label="Maximize or restore window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5h9v9h-9z"/></svg></button>
+              <button id="btn-window-close" type="button" class="window-close" title="Close" aria-label="Close window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
+            </div>
+          </div>
+        </header>
+
+        <aside class="side-rail" aria-label="Map navigation, category filters, and disk telemetry">
+          <nav class="map-navigation" aria-label="Current folder">
+            <button id="btn-up-folder" type="button" class="hud-btn rail-up-button" disabled>
+              Up / Back
+            </button>
+            <div id="folder-breadcrumbs" class="folder-breadcrumbs rail-breadcrumbs"></div>
+          </nav>
+
+          <div class="rail-group">
+            <span class="rail-label">Categories</span>
+            <div class="category-filters" role="group" aria-label="Category filters">
+              <button type="button" class="filter-toggle" data-category="0" aria-pressed="true">System</button>
+              <button type="button" class="filter-toggle" data-category="1" aria-pressed="true">Apps</button>
+              <button type="button" class="filter-toggle" data-category="2" aria-pressed="true">User</button>
+              <button type="button" class="filter-toggle" data-category="3" aria-pressed="true">Media</button>
+            </div>
+          </div>
+
+          <div class="rail-group">
+            <span class="rail-label">View</span>
+            <div
+              class="view-mode-switch"
+              role="group"
+              aria-label="Map view mode"
+              title="Switch between a top-down blueprint and an extruded view. Press 3 or focus the map and press Tab; hold Space and drag, or middle-drag, to orbit."
+            >
+              <button id="btn-view-2d" type="button" aria-pressed="true">2D View</button>
+              <button id="btn-view-3d" type="button" aria-pressed="false">3D View</button>
+            </div>
+            <span
+              id="orbit-hint"
+              class="orbit-hint"
+              role="status"
+              aria-live="polite"
+              aria-hidden="true"
+              hidden
+            >
+              Orbit / Tilt View
+            </span>
+          </div>
+
+          <div class="rail-actions">
+            <button id="btn-recenter" type="button" class="hud-btn" title="Recenter the current map view">
+              Recenter
+            </button>
+            <button
+              id="btn-reset-camera"
+              type="button"
+              class="hud-btn"
+              title="Zoom to fit the complete volume and reset the camera"
+            >
+              Zoom to Fit / Reset
+            </button>
+          </div>
+
+          <div class="rail-footer">
             <div class="disk-telemetry" aria-label="Live disk telemetry">
               <span id="disk-io-pulse" class="disk-io-pulse" aria-hidden="true"></span>
               <span id="disk-capacity">Waiting for NTFS volume</span>
@@ -93,63 +160,12 @@
                 <span id="disk-capacity-fill"></span>
               </div>
             </div>
-            <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open settings and audit history" aria-label="Settings and audit history">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.5 1.2-1.5 2.6-1.8-.7a8.5 8.5 0 0 1-1.6.9l-.3 1.9h-3l-.3-1.9a8.5 8.5 0 0 1-1.6-.9l-1.8.7-1.5-2.6 1.5-1.2a8.5 8.5 0 0 1 0-1.9l-1.5-1.2 1.5-2.6 1.8.7a8.5 8.5 0 0 1 1.6-.9l.3-1.9h3l.3 1.9a8.5 8.5 0 0 1 1.6.9l1.8-.7 1.5 2.6-1.5 1.2a8.5 8.5 0 0 1 0 1.8Z"/></svg>
-            </button>
-            <div class="window-controls" role="group" aria-label="Window controls">
-              <button id="btn-window-minimize" type="button" title="Minimize" aria-label="Minimize window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
-              <button id="btn-window-maximize" type="button" title="Maximize or restore" aria-label="Maximize or restore window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5h9v9h-9z"/></svg></button>
-              <button id="btn-window-close" type="button" class="window-close" title="Close" aria-label="Close window"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
+            <div class="hud-status-wrap" aria-live="polite">
+              <span id="status-dot" class="status-dot status-ready" aria-hidden="true"></span>
+              <span id="hud-status" class="hud-status-text">Ready — Standby</span>
             </div>
           </div>
-        </header>
-
-        <section class="hud-subbar" aria-label="Map navigation and controls">
-          <nav class="map-navigation" aria-label="Current folder">
-            <button id="btn-up-folder" type="button" class="hud-btn" disabled>Up / Back</button>
-            <div id="folder-breadcrumbs" class="folder-breadcrumbs"></div>
-          </nav>
-          <div class="category-filters" role="group" aria-label="Category filters">
-            <button type="button" class="filter-toggle" data-category="0" aria-pressed="true">System</button>
-            <button type="button" class="filter-toggle" data-category="1" aria-pressed="true">Apps</button>
-            <button type="button" class="filter-toggle" data-category="2" aria-pressed="true">User</button>
-            <button type="button" class="filter-toggle" data-category="3" aria-pressed="true">Media</button>
-          </div>
-          <div
-            class="view-mode-switch"
-            role="group"
-            aria-label="Map view mode"
-            title="Switch between a top-down blueprint and an extruded view. Press 3 or focus the map and press Tab; hold Space and drag, or middle-drag, to orbit."
-          >
-            <button id="btn-view-2d" type="button" aria-pressed="true">2D View</button>
-            <button id="btn-view-3d" type="button" aria-pressed="false">3D View</button>
-          </div>
-          <span
-            id="orbit-hint"
-            class="orbit-hint"
-            role="status"
-            aria-live="polite"
-            aria-hidden="true"
-            hidden
-          >
-            Orbit / Tilt View
-          </span>
-          <button id="btn-recenter" type="button" class="hud-btn" title="Recenter the current map view">
-            Recenter
-          </button>
-          <button
-            id="btn-reset-camera"
-            type="button"
-            class="hud-btn"
-            title="Zoom to fit the complete volume and reset the camera"
-          >
-            Zoom to Fit / Reset
-          </button>
-          <div class="hud-status-wrap" aria-live="polite">
-            <span id="status-dot" class="status-dot status-ready" aria-hidden="true"></span>
-            <span id="hud-status" class="hud-status-text">Ready — Standby</span>
-          </div>
-        </section>
+        </aside>
       </div>
 
       <div class="map-legend" aria-label="Map legend">
@@ -162,23 +178,42 @@
         </button>
         <span id="reclaimable-total" class="reclaimable-total">Reclaimable: Run Preview</span>
         <span id="layout-status" class="layout-status" title="Layout memory budget and simplification state" hidden></span>
-        <button id="btn-map-outdated" type="button" class="map-outdated" hidden>
-          Map Outdated · Refresh
-        </button>
       </div>
 
-      <aside id="selected-node-card" class="selected-node-card" role="status" aria-live="polite" hidden>
-        <strong id="selected-node-title" class="selected-node-title">Selected node</strong>
-        <span id="selected-node-path" class="selected-node-path"></span>
-        <span id="selected-node-details" class="selected-node-details"></span>
-        <div class="inspector-actions">
-          <button id="btn-open-folder" type="button" class="hud-btn">Open Folder</button>
-          <button id="btn-open-explorer" type="button" class="hud-btn">Open in Explorer</button>
-          <button id="btn-preview-clean" type="button" class="hud-btn hud-btn-primary">
-            Preview Clean
-          </button>
+      <div class="right-dock">
+        <aside id="selected-node-card" class="selected-node-card" role="status" aria-live="polite" hidden>
+          <strong id="selected-node-title" class="selected-node-title">Selected node</strong>
+          <span id="selected-node-path" class="selected-node-path"></span>
+          <span id="selected-node-details" class="selected-node-details"></span>
+          <div class="inspector-actions">
+            <button id="btn-open-folder" type="button" class="hud-btn">Open Folder</button>
+            <button id="btn-open-explorer" type="button" class="hud-btn">Open in Explorer</button>
+            <button id="btn-preview-clean" type="button" class="hud-btn hud-btn-primary">
+              Preview Clean
+            </button>
+          </div>
+        </aside>
+
+        <div id="toast-stack" class="toast-stack" role="status" aria-live="polite">
+          <div id="scan-summary-toast" class="toast toast-scan" hidden>
+            <span class="toast-mark toast-mark-scan" aria-hidden="true"></span>
+            <div class="toast-copy">
+              <strong class="toast-title">Scan complete</strong>
+              <span id="scan-summary-text" class="toast-text"></span>
+            </div>
+          </div>
+          <div id="map-outdated-toast" class="toast toast-map" hidden>
+            <span class="toast-mark toast-mark-map" aria-hidden="true"></span>
+            <div class="toast-copy">
+              <strong id="map-toast-title" class="toast-title">Map refreshed</strong>
+              <span id="map-toast-text" class="toast-text"></span>
+            </div>
+            <button id="btn-map-toast-refresh" type="button" class="toast-action" hidden>
+              Rescan
+            </button>
+          </div>
         </div>
-      </aside>
+      </div>
 
       <aside id="map-hover-callout" class="map-hover-callout" aria-hidden="true" hidden>
         <strong id="map-hover-name"></strong>

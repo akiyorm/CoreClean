@@ -287,8 +287,9 @@ pub fn find_duplicates_in(candidates: Vec<CandidateFile>, min_size_bytes: u64) -
             }
             files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
             let copies = files.len();
-            let redundant_bytes =
-                bucket.size_bytes.saturating_mul(u64::try_from(copies - 1).unwrap_or(0));
+            let redundant_bytes = bucket
+                .size_bytes
+                .saturating_mul(u64::try_from(copies - 1).unwrap_or(0));
             if files.len() > MAX_FILES_PER_GROUP {
                 files.truncate(MAX_FILES_PER_GROUP);
             }
@@ -653,7 +654,10 @@ mod tests {
         );
 
         let report = scan_candidates(&index, 1024);
-        assert_eq!(report.files_considered, 3, "reparse points and small files are excluded");
+        assert_eq!(
+            report.files_considered, 3,
+            "reparse points and small files are excluded"
+        );
         assert_eq!(report.candidate_files, 2);
         assert_eq!(report.candidate_groups, 1);
         assert_eq!(report.redundant_bytes, 4096);
@@ -711,8 +715,14 @@ mod tests {
         assert_eq!(group.copies, 2);
         assert_eq!(group.sha256, sha256_hex(&payload));
         assert!(group.files.iter().all(|file| file.size_bytes == 4096));
-        assert!(group.files.iter().any(|file| file.path.ends_with("copy_one.bin")));
-        assert!(group.files.iter().any(|file| file.path.ends_with("copy_two.bin")));
+        assert!(group
+            .files
+            .iter()
+            .any(|file| file.path.ends_with("copy_one.bin")));
+        assert!(group
+            .files
+            .iter()
+            .any(|file| file.path.ends_with("copy_two.bin")));
     }
 
     #[test]

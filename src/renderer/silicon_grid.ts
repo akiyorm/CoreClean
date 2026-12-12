@@ -72,14 +72,14 @@ void main() {
   );
   vec2 worldPos = u_camera_center + vec2(worldOffset.x, -worldOffset.y);
   vec3 color = mix(
-    vec3(0.028, 0.036, 0.058),
-    vec3(0.050, 0.064, 0.096),
+    vec3(0.031, 0.024, 0.090),
+    vec3(0.055, 0.043, 0.128),
     exp(-2.4 * dot(centerOffset, centerOffset))
   );
   float minorGrid = gridLine(px, 48.0, 1.0);
   float majorGrid = gridLine(px, 192.0, 1.15);
-  color += vec3(0.032, 0.062, 0.096) * minorGrid * 0.22;
-  color += vec3(0.058, 0.132, 0.198) * majorGrid * 0.22;
+  color += vec3(0.055, 0.048, 0.105) * minorGrid * 0.10;
+  color += vec3(0.085, 0.074, 0.150) * majorGrid * 0.12;
   const vec2 PACKAGE_MIN = vec2(0.045, 0.105);
   const vec2 PACKAGE_MAX = vec2(0.955, 0.895);
   const vec2 CONTENT_MIN = vec2(0.08, 0.15);
@@ -170,8 +170,8 @@ void main() {
   color += vec3(0.12, 0.55, 0.72) * busRoute * (0.12 + 0.48 * busSignal) * traceLod;
 
   float pulseWave = 0.5 + 0.5 * sin((px.x + px.y) * 0.008 - u_time * 1.4);
-  color += vec3(0.220, 0.740, 0.970) * majorGrid * minorGrid
-    * (0.18 + 0.25 * pulseWave);
+  color += vec3(0.110, 0.095, 0.190) * majorGrid * minorGrid
+    * (0.06 + 0.07 * pulseWave);
 
   if (u_discharge_age >= 0.0 && u_discharge_age < 1.2) {
     float radius = 1.2 * (1.0 - u_discharge_age / 1.2);
@@ -584,6 +584,7 @@ export interface SiliconRendererOptions {
   onLoadStateChange: (message: string | null) => void;
   onViewModeChange: (mode: "2d" | "3d") => void;
   onOrbitHintChange: (active: boolean) => void;
+  onZoomStateChange: (zoomedIntoDie: boolean) => void;
 }
 
 export interface GpuNodeRect {
@@ -617,6 +618,8 @@ export class SiliconGridRenderer {
   private readonly onLoadStateChange: SiliconRendererOptions["onLoadStateChange"];
   private readonly onViewModeChange: SiliconRendererOptions["onViewModeChange"];
   private readonly onOrbitHintChange: SiliconRendererOptions["onOrbitHintChange"];
+  private readonly onZoomStateChange: SiliconRendererOptions["onZoomStateChange"];
+  private zoomedIntoDie = false;
   private gl: WebGL2RenderingContext | null = null;
   private backgroundProgram: WebGLProgram | null = null;
   private nodeProgram: WebGLProgram | null = null;
@@ -747,6 +750,7 @@ export class SiliconGridRenderer {
     this.onLoadStateChange = options.onLoadStateChange;
     this.onViewModeChange = options.onViewModeChange;
     this.onOrbitHintChange = options.onOrbitHintChange;
+    this.onZoomStateChange = options.onZoomStateChange;
   }
 
   public start(): void {
@@ -1127,6 +1131,16 @@ export class SiliconGridRenderer {
       maximumDepth = Math.max(maximumDepth, data[offset + 4]);
     }
     return maximumDepth;
+  }
+
+  private updateZoomHudState(): void {
+    const overview = Math.max(0.25, this.overviewZoom);
+    const zoomedIntoDie = this.focusPath !== null || this.zoom > overview * 1.45;
+    if (zoomedIntoDie === this.zoomedIntoDie) {
+      return;
+    }
+    this.zoomedIntoDie = zoomedIntoDie;
+    this.onZoomStateChange(zoomedIntoDie);
   }
 
   public dispose(): void {
@@ -1916,6 +1930,7 @@ export class SiliconGridRenderer {
       this.cameraDirty = true;
       this.overlayDirty = true;
     }
+    this.updateZoomHudState();
     updateViewProjection(
       this.viewProjectionMatrix,
       this.cameraX,

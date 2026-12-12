@@ -255,6 +255,10 @@ interface LayoutStatus {
 }
 
 const MEBIBYTE = 1024 * 1024;
+const SCAN_SUMMARY_TOAST_MS = 15_000;
+const MAP_NOTIFICATION_TOAST_MS = 8_000;
+const MAP_REFRESH_INTERVAL_MS = 180_000;
+const TOAST_FADE_MS = 340;
 
 function formatSignedBytes(bytes: number): string {
   return `${bytes >= 0 ? "+" : "-"}${formatBytesHuman(Math.abs(bytes))}`;
@@ -318,7 +322,12 @@ class HudController {
   private readonly diskCapacityEl: HTMLElement;
   private readonly diskCapacityFillEl: HTMLElement;
   private readonly diskIoPulseEl: HTMLElement;
-  private readonly mapOutdatedBtnEl: HTMLButtonElement;
+  private readonly scanToastEl: HTMLElement;
+  private readonly scanToastTextEl: HTMLElement;
+  private readonly mapToastEl: HTMLElement;
+  private readonly mapToastTitleEl: HTMLElement;
+  private readonly mapToastTextEl: HTMLElement;
+  private readonly mapToastRefreshBtnEl: HTMLButtonElement;
   private readonly contextMenuEl: HTMLElement;
   private readonly contextMenuButtons: HTMLButtonElement[];
   private readonly auditPanelEl: HTMLDetailsElement;
@@ -376,6 +385,10 @@ class HudController {
   private lastDiskTelemetryKey = "";
   private lastChangedItems = 0;
   private scanBaselineReady = false;
+  private fullRescanRequired = false;
+  private scanToastTimerId: number | null = null;
+  private mapToastTimerId: number | null = null;
+  private mapRefreshTimerId: number | null = null;
   private contextMenuNode: GpuNodeRect | null = null;
   private hoverCalloutKey = "";
   private breadcrumbDrag: { pointerId: number; startX: number; scrollLeft: number } | null = null;
@@ -420,7 +433,12 @@ class HudController {
     const diskCapacityEl = document.getElementById("disk-capacity");
     const diskCapacityFillEl = document.getElementById("disk-capacity-fill");
     const diskIoPulseEl = document.getElementById("disk-io-pulse");
-    const mapOutdatedBtnEl = document.getElementById("btn-map-outdated");
+    const scanToastEl = document.getElementById("scan-summary-toast");
+    const scanToastTextEl = document.getElementById("scan-summary-text");
+    const mapToastEl = document.getElementById("map-outdated-toast");
+    const mapToastTitleEl = document.getElementById("map-toast-title");
+    const mapToastTextEl = document.getElementById("map-toast-text");
+    const mapToastRefreshBtnEl = document.getElementById("btn-map-toast-refresh");
     const contextMenuEl = document.getElementById("node-context-menu");
     const auditPanelEl = document.getElementById("audit-history-panel");
     const hoverCalloutEl = document.getElementById("map-hover-callout");
@@ -490,7 +508,12 @@ class HudController {
       !diskCapacityEl ||
       !diskCapacityFillEl ||
       !diskIoPulseEl ||
-      !(mapOutdatedBtnEl instanceof HTMLButtonElement) ||
+      !scanToastEl ||
+      !scanToastTextEl ||
+      !mapToastEl ||
+      !mapToastTitleEl ||
+      !mapToastTextEl ||
+      !(mapToastRefreshBtnEl instanceof HTMLButtonElement) ||
       !contextMenuEl ||
       !(auditPanelEl instanceof HTMLDetailsElement) ||
       !(auditToggleBtn instanceof HTMLButtonElement) ||
@@ -562,7 +585,12 @@ class HudController {
     this.diskCapacityEl = diskCapacityEl;
     this.diskCapacityFillEl = diskCapacityFillEl;
     this.diskIoPulseEl = diskIoPulseEl;
-    this.mapOutdatedBtnEl = mapOutdatedBtnEl;
+    this.scanToastEl = scanToastEl;
+    this.scanToastTextEl = scanToastTextEl;
+    this.mapToastEl = mapToastEl;
+    this.mapToastTitleEl = mapToastTitleEl;
+    this.mapToastTextEl = mapToastTextEl;
+    this.mapToastRefreshBtnEl = mapToastRefreshBtnEl;
     this.contextMenuEl = contextMenuEl;
     this.auditPanelEl = auditPanelEl;
     this.hoverCalloutEl = hoverCalloutEl;
@@ -601,7 +629,8 @@ class HudController {
     this.volumeSelectEl.addEventListener("change", () => {
       this.volumeChangeHandler?.(this.volumeSelectEl.value);
     });
-    this.mapOutdatedBtnEl.addEventListener("click", () => {
+    this.mapToastRefreshBtnEl.addEventListener("click", () => {
+      this.fadeOutToast(this.mapToastEl, "map");
       void this.runVolumeScan();
     });
     auditToggleBtn.addEventListener("click", () => {
@@ -833,17 +862,150 @@ class HudController {
     this.closeDrawerBtnEl.addEventListener("click", () => {
       this.drawerEl.hidden = true;
     });
+
+    this.mapRefreshTimerId = window.setInterval(() => {
+      void this.runScheduledMapRefresh();
+    }, MAP_REFRESH_INTERVAL_MS);
+  }
+
+  public dispose(): void {
+    if (this.scanToastTimerId !== null) {
+      window.clearTimeout(this.scanToastTimerId);
+      this.scanToastTimerId = null;
+    }
+    if (this.mapToastTimerId !== null) {
+      window.clearTimeout(this.mapToastTimerId);
+      this.mapToastTimerId = null;
+    }
+    if (this.mapRefreshTimerId !== null) {
+      window.clearInterval(this.mapRefreshTimerId);
+      this.mapRefreshTimerId = null;
+    }
   }
 
   public setStatus(text: string, healthy: boolean): void {
     if (this.lastStatusText !== text) {
       this.statusTextEl.textContent = text;
+      this.statusTextEl.title = text;
       this.lastStatusText = text;
     }
     if (this.lastHealthy !== healthy) {
       this.statusDotEl.classList.toggle("status-ready", healthy);
       this.statusDotEl.classList.toggle("status-error", !healthy);
       this.lastHealthy = healthy;
+    }
+  }
+
+  public setDieZoomState(zoomed: boolean): void {
+    document.getElementById("app")?.classList.toggle("is-die-zoomed", zoomed);
+  }
+
+  public showScanSummary(summary: ScanSummary): void {
+    this.scanToastTextEl.textContent =
+      `Indexed ${summary.total_files.toLocaleString("en-US")} files ` +
+      `(${formatBytesHuman(summary.total_bytes)}) in ` +
+      `${summary.elapsed_ms.toLocaleString("en-US")} ms`;
+    this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
+  }
+
+  private showMapToast(title: string, text: string, allowRescan: boolean): void {
+    this.mapToastTitleEl.textContent = title;
+    this.mapToastTextEl.textContent = text;
+    this.mapToastRefreshBtnEl.hidden = !allowRescan;
+    this.showToast(this.mapToastEl, MAP_NOTIFICATION_TOAST_MS, "map");
+  }
+
+  private showToast(
+    toast: HTMLElement,
+    durationMs: number,
+    kind: "scan" | "map"
+  ): void {
+    const previousTimer =
+      kind === "scan" ? this.scanToastTimerId : this.mapToastTimerId;
+    if (previousTimer !== null) {
+      window.clearTimeout(previousTimer);
+    }
+    const wasVisible = !toast.hidden && toast.classList.contains("is-visible");
+    toast.hidden = false;
+    if (!wasVisible) {
+      toast.classList.remove("is-visible");
+      window.requestAnimationFrame(() => toast.classList.add("is-visible"));
+    }
+    const nextTimer = window.setTimeout(
+      () => this.fadeOutToast(toast, kind),
+      durationMs
+    );
+    if (kind === "scan") {
+      this.scanToastTimerId = nextTimer;
+    } else {
+      this.mapToastTimerId = nextTimer;
+    }
+  }
+
+  private fadeOutToast(toast: HTMLElement, kind: "scan" | "map"): void {
+    const activeTimer =
+      kind === "scan" ? this.scanToastTimerId : this.mapToastTimerId;
+    if (activeTimer !== null) {
+      window.clearTimeout(activeTimer);
+    }
+    if (kind === "scan") {
+      this.scanToastTimerId = null;
+    } else {
+      this.mapToastTimerId = null;
+    }
+    toast.classList.remove("is-visible");
+    window.setTimeout(() => {
+      if (!toast.classList.contains("is-visible")) {
+        toast.hidden = true;
+      }
+    }, TOAST_FADE_MS);
+  }
+
+  private dismissMapToast(): void {
+    if (!this.mapToastEl.hidden) {
+      this.fadeOutToast(this.mapToastEl, "map");
+    }
+  }
+
+  private async runScheduledMapRefresh(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    if (this.fullRescanRequired) {
+      this.showMapToast(
+        "Full rescan required",
+        "Incremental indexing is unavailable. Rescan the volume to refresh the live map.",
+        true
+      );
+      return;
+    }
+    if (!this.scanBaselineReady || this.lastChangedItems <= 0) {
+      return;
+    }
+
+    const changes = this.lastChangedItems;
+    try {
+      this.mapUpdateHandler?.(false);
+      if ("__TAURI_INTERNALS__" in window) {
+        const volume = this.volumeSelectEl.value;
+        if (volume) {
+          const telemetry = await invoke<DiskTelemetry>("start_disk_monitor", { volume });
+          this.updateDiskTelemetry(telemetry);
+        }
+      }
+      this.showMapToast(
+        "Map refreshed",
+        `${changes.toLocaleString("en-US")} file system changes were applied to the live map.`,
+        false
+      );
+      this.setStatus(
+        `Map refreshed with ${changes.toLocaleString("en-US")} indexed changes.`,
+        true
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.setStatus(`Scheduled map refresh failed: ${message}`, false);
+      this.showMapToast("Map refresh failed", message, true);
     }
   }
 
@@ -1095,8 +1257,6 @@ class HudController {
       telemetry.volume,
       telemetry.total_bytes,
       telemetry.free_bytes,
-      telemetry.changed_items,
-      telemetry.io_active,
       telemetry.journal_status,
     ].join("|");
     if (this.lastDiskTelemetryKey !== telemetryKey) {
@@ -1104,11 +1264,6 @@ class HudController {
       this.diskCapacityFillEl.style.width = `${usedPercent.toFixed(1)}%`;
       this.diskCapacityFillEl.setAttribute("aria-valuenow", usedPercent.toFixed(1));
       this.diskCapacityEl.title = telemetry.journal_status || "NTFS capacity is current.";
-      this.mapOutdatedBtnEl.hidden = !this.scanBaselineReady || telemetry.changed_items <= 0;
-      if (telemetry.changed_items > 0) {
-        this.mapOutdatedBtnEl.textContent =
-          `Map Outdated · Refresh (${telemetry.changed_items.toLocaleString("en-US")} changes)`;
-      }
       this.lastDiskTelemetryKey = telemetryKey;
     }
     this.diskIoPulseEl.classList.toggle("is-active", telemetry.io_active);
@@ -1116,7 +1271,10 @@ class HudController {
 
   public setScanBaselineReady(ready: boolean): void {
     this.scanBaselineReady = ready;
-    this.mapOutdatedBtnEl.hidden = !ready || this.lastChangedItems <= 0;
+    this.fullRescanRequired = false;
+    if (!ready) {
+      this.dismissMapToast();
+    }
   }
 
   public inspectNode(node: GpuNodeRect | null): NodeInspection | null {
@@ -1293,6 +1451,7 @@ class HudController {
 
     const volume = this.volumeSelectEl.value || "C:\\";
     this.setBusyState(true);
+    this.dismissMapToast();
     this.scanStartHandler?.();
     this.setStatus(`Scanning ${volume} via raw NTFS $MFT...`, true);
 
@@ -1307,11 +1466,8 @@ class HudController {
       void this.refreshLayoutStatus();
       void this.refreshCleanerRules();
       this.mapUpdateHandler?.(false);
-      const formattedSize = formatBytesHuman(summary.total_bytes);
-      this.setStatus(
-        `Indexed ${summary.total_files.toLocaleString("en-US")} files (${formattedSize}) in ${summary.elapsed_ms} ms`,
-        true
-      );
+      this.showScanSummary(summary);
+      this.setStatus(`Index ready · ${summary.volume}`, true);
       console.info(
         `[CoreClean v1.0.0] ${summary.volume} Top Directories:`,
         summary.top_directories
@@ -1627,8 +1783,8 @@ class HudController {
   public applyIncrementalReport(report: IncrementalSyncReport): void {
     if (report.requiresFullRescan) {
       this.scanBaselineReady = false;
-      this.mapOutdatedBtnEl.hidden = false;
-      this.mapOutdatedBtnEl.textContent = "Full Rescan Required";
+      this.fullRescanRequired = true;
+      this.dismissMapToast();
       this.setStatus(`Incremental update unavailable: ${report.reason} Run a full rescan.`, false);
       return;
     }
@@ -2162,6 +2318,7 @@ function bootstrap(): void {
     onLoadStateChange: (message) => hud.setSynthesisState(message),
     onViewModeChange: (mode) => hud.updateViewMode(mode),
     onOrbitHintChange: (active) => hud.setOrbitHint(active),
+    onZoomStateChange: (zoomed) => hud.setDieZoomState(zoomed),
   });
   hud.setMapUpdateHandler((discharge) => renderer.refreshGpuNodes(discharge));
   hud.setScanStartHandler(() => renderer.beginLoading("Indexing MFT & Building Die Topology..."));
@@ -2204,6 +2361,18 @@ function bootstrap(): void {
 
   renderer.start();
   void hydrateVolumes(hud);
+  const titlebar = document.querySelector<HTMLElement>(".titlebar");
+  if (titlebar) {
+    const syncTitlebarHeight = (): void => {
+      document.documentElement.style.setProperty(
+        "--titlebar-height",
+        `${titlebar.getBoundingClientRect().height}px`
+      );
+    };
+    const titlebarObserver = new ResizeObserver(syncTitlebarHeight);
+    titlebarObserver.observe(titlebar);
+    syncTitlebarHeight();
+  }
   let telemetryPollBusy = false;
   const telemetryPollId = window.setInterval(async () => {
     if (telemetryPollBusy || !("__TAURI_INTERNALS__" in window)) {
@@ -2235,6 +2404,7 @@ function bootstrap(): void {
   }, 5000);
 
   window.addEventListener("beforeunload", () => {
+    hud.dispose();
     renderer.dispose();
     window.clearInterval(telemetryPollId);
     window.clearInterval(incrementalPollId);

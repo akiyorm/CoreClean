@@ -443,8 +443,9 @@ pub fn list_rule_views(
     audit_db_path: Option<&str>,
 ) -> Result<Vec<CleanerRuleView>, String> {
     let ruleset = load_cleaner_ruleset(custom_rules_toml)?;
-    let overrides = crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))
-        .unwrap_or_default();
+    let overrides =
+        crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))
+            .unwrap_or_default();
     Ok(ruleset
         .cleaner
         .iter()
@@ -569,7 +570,8 @@ pub fn run_cleaner(
     let ruleset = load_cleaner_ruleset(options.custom_rules_toml.as_deref())?;
     let active_procs = running_process_names();
     let override_path = resolve_audit_db_path(options.audit_db_path.as_deref());
-    let scope_overrides = crate::rule_overrides::load_overrides_from(&override_path).unwrap_or_default();
+    let scope_overrides =
+        crate::rule_overrides::load_overrides_from(&override_path).unwrap_or_default();
 
     let selected_ids: HashSet<String> = options
         .rule_ids
@@ -1542,10 +1544,16 @@ mod tests {
         };
         let report = run_cleaner(None, &options).expect("scoped dry run succeeds");
         assert_eq!(report.rules.len(), 1);
-        assert_eq!(report.rules[0].matched_files, 1, "only big.tmp passes the scope");
+        assert_eq!(
+            report.rules[0].matched_files, 1,
+            "only big.tmp passes the scope"
+        );
         assert_eq!(report.rules[0].skipped_filtered, 2);
         assert_eq!(report.total_skipped_filtered, 2);
-        assert!(report.dry_run, "scope filtering never deletes without execute");
+        assert!(
+            report.dry_run,
+            "scope filtering never deletes without execute"
+        );
         assert!(sandbox.join("big.tmp").exists());
         assert!(keep_dir.join("kept.tmp").exists());
 

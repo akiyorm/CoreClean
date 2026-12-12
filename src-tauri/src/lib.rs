@@ -20,12 +20,15 @@ mod app_runtime {
 
     use crate::gpu_layout::{
         build_gpu_layout_indexed, build_gpu_layout_indexed_from, category_id_for_root_name,
-        cull_gpu_node_positions, cull_gpu_nodes, gpu_node_metadata_at_positions, layout_scratch_bytes,
-        GpuViewport, MAX_LAYOUT_NODES, MAX_LAYOUT_SCRATCH_BYTES, MAX_VISIBLE_LABEL_BYTES,
+        cull_gpu_node_positions, cull_gpu_nodes, gpu_node_metadata_at_positions,
+        layout_scratch_bytes, GpuViewport, MAX_LAYOUT_NODES, MAX_LAYOUT_SCRATCH_BYTES,
+        MAX_VISIBLE_LABEL_BYTES,
     };
     use crate::ipc_contract::{validate_visible_metadata, LayoutRevision, VisibleGpuNodeMetadata};
     use crate::ipc_types::{gpu_nodes_as_bytes, GpuNode};
-    use crate::{cleaner, duplicates, incremental, mft, platform, rule_overrides, search, snapshot};
+    use crate::{
+        cleaner, duplicates, incremental, mft, platform, rule_overrides, search, snapshot,
+    };
     use tauri::Manager;
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -867,7 +870,10 @@ mod app_runtime {
 
     #[tauri::command]
     fn reset_cleaner_rule_override(rule_id: Option<String>) -> Result<usize, String> {
-        rule_overrides::clear_overrides_in(&cleaner::resolve_audit_db_path(None), rule_id.as_deref())
+        rule_overrides::clear_overrides_in(
+            &cleaner::resolve_audit_db_path(None),
+            rule_id.as_deref(),
+        )
     }
 
     #[tauri::command]
@@ -883,7 +889,8 @@ mod app_runtime {
             .and_then(|index| index.as_ref().map(|index| index.nodes.len()))
             .unwrap_or(0);
         let scratch_bytes = layout_scratch_bytes(total_nodes, total_nodes.saturating_sub(1));
-        let simplified = total_nodes > MAX_LAYOUT_NODES || scratch_bytes > MAX_LAYOUT_SCRATCH_BYTES;
+        let flat = scratch_bytes > MAX_LAYOUT_SCRATCH_BYTES;
+        let simplified = total_nodes > MAX_LAYOUT_NODES || flat;
         Ok(LayoutStatus {
             layout_revision: layout.revision.value(),
             total_nodes,
@@ -893,7 +900,7 @@ mod app_runtime {
             node_budget: MAX_LAYOUT_NODES,
             label_budget_bytes: MAX_VISIBLE_LABEL_BYTES,
             simplified,
-            flat: simplified,
+            flat,
         })
     }
 

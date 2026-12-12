@@ -12,15 +12,23 @@ use crate::mft;
 pub enum CliAction {
     LaunchGui,
     PrintVersion,
-    RunHealthServer { port: u16 },
-    ScanVolume { volume: String },
+    RunHealthServer {
+        port: u16,
+    },
+    ScanVolume {
+        volume: String,
+    },
     FindDuplicates {
         volume: String,
         min_size_mb: u64,
         hash: bool,
     },
-    CleanDryRun { rules_file: Option<String> },
-    CleanExecute { rules_file: Option<String> },
+    CleanDryRun {
+        rules_file: Option<String>,
+    },
+    CleanExecute {
+        rules_file: Option<String>,
+    },
 }
 
 /// Parses process command-line arguments (skipping argv[0]).

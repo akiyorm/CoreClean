@@ -171,7 +171,7 @@ pub fn build_gpu_layout_with_stats(
     }
 
     let scratch_bytes = layout_scratch_bytes(len, len.saturating_sub(1));
-    if len > MAX_LAYOUT_NODES || scratch_bytes > MAX_LAYOUT_SCRATCH_BYTES {
+    if scratch_bytes > MAX_LAYOUT_SCRATCH_BYTES {
         return build_flat_layout(index, active_root_id, scratch_bytes);
     }
 
@@ -245,14 +245,12 @@ pub fn build_gpu_layout_with_stats(
             continue;
         }
         let node = nodes[task.node_idx];
-        let node_children = if task.aggregate_bytes == 0
-            && node.is_dir()
-            && node.flags & NODE_FLAG_REPARSE == 0
-        {
-            child_index.children(task.node_idx)
-        } else {
-            &[]
-        };
+        let node_children =
+            if task.aggregate_bytes == 0 && node.is_dir() && node.flags & NODE_FLAG_REPARSE == 0 {
+                child_index.children(task.node_idx)
+            } else {
+                &[]
+            };
         let child_weight = if node_children.is_empty() {
             0
         } else {
@@ -337,7 +335,8 @@ fn build_flat_layout(
     use std::collections::BinaryHeap;
 
     let nodes = &index.nodes;
-    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(FLAT_LAYOUT_TOP_NODES + 1);
+    let mut heap: BinaryHeap<Reverse<(u64, u32)>> =
+        BinaryHeap::with_capacity(FLAT_LAYOUT_TOP_NODES + 1);
     let mut subtree_bytes = 0u64;
     for (idx, node) in nodes.iter().enumerate() {
         if idx == active_root_id || !node.is_in_use() || node.size == 0 {
@@ -416,7 +415,12 @@ fn build_flat_layout(
     let mut node_indices = Vec::with_capacity(queue.len());
     let mut aggregate_sizes = Vec::with_capacity(queue.len());
     for task in queue {
-        layout.push(task_to_gpu_node(task, nodes[task.node_idx], total_bytes, false));
+        layout.push(task_to_gpu_node(
+            task,
+            nodes[task.node_idx],
+            total_bytes,
+            false,
+        ));
         node_indices.push(task.node_idx);
         aggregate_sizes.push(task.aggregate_bytes);
     }
@@ -616,10 +620,7 @@ fn append_child_tasks(
     let mut detailed_files = 0usize;
     let mut detailed_directories = 0usize;
     let mut aggregate_bytes = [0u64; 2];
-    for &idx in children
-        .iter()
-        .filter(|&&idx| nodes[idx as usize].size > 0)
-    {
+    for &idx in children.iter().filter(|&&idx| nodes[idx as usize].size > 0) {
         let node = &nodes[idx as usize];
         if node.is_dir() {
             detailed_directories += 1;
@@ -1065,17 +1066,13 @@ pub fn gpu_node_metadata_at_positions(
             diff.and_then(|lookup| lookup.diff_for(u32::try_from(node_idx).unwrap_or(u32::MAX)));
         debug_assert!(node_diff.is_none_or(|entry| diff_kind_name(entry.kind) != "Unchanged"));
         // The path is the only unbounded field, so it absorbs the remaining label budget first.
-        let estimated_label_bytes = name
-            .len()
-            .saturating_add(path.len())
-            .saturating_add(96);
-        let label_path = if label_bytes.saturating_add(estimated_label_bytes)
-            > MAX_VISIBLE_LABEL_BYTES
-        {
-            shorten_path(&path, LABEL_PATH_TAIL_CHARS)
-        } else {
-            path
-        };
+        let estimated_label_bytes = name.len().saturating_add(path.len()).saturating_add(96);
+        let label_path =
+            if label_bytes.saturating_add(estimated_label_bytes) > MAX_VISIBLE_LABEL_BYTES {
+                shorten_path(&path, LABEL_PATH_TAIL_CHARS)
+            } else {
+                path
+            };
         let label = VisibleNodeLabel {
             name: name.to_string(),
             size_bytes: size,
@@ -1486,12 +1483,7 @@ mod tests {
         };
         name_arena.extend_from_slice(b"Data");
         let mut total_bytes = 0u64;
-        for (idx, node) in nodes
-            .iter_mut()
-            .enumerate()
-            .take(node_count + 7)
-            .skip(7)
-        {
+        for (idx, node) in nodes.iter_mut().enumerate().take(node_count + 7).skip(7) {
             let size = base_size.saturating_add(u64::try_from(idx % 97).unwrap_or(0));
             total_bytes = total_bytes.saturating_add(size);
             *node = FileNode {
@@ -1552,13 +1544,31 @@ mod tests {
     }
 
     #[test]
-    fn oversized_volumes_fall_back_to_a_bounded_flat_die() {
+    fn large_volumes_within_scratch_budget_keep_the_hierarchical_die_layout() {
         let index = synthetic_index(MAX_LAYOUT_NODES + 10, 1024);
         let (layout, indices, aggregates, stats) =
             build_gpu_layout_with_stats(&index, NTFS_ROOT_FRN as usize);
 
-        assert!(stats.flat && stats.simplified);
-        assert!(layout.len() <= FLAT_LAYOUT_TOP_NODES + 2);
+        assert!(!stats.flat);
+        assert!(layout.len() < MAX_LAYOUT_NODES);
+        assert_eq!(indices.first(), Some(&6));
+        assert_eq!(
+            layout.first().map(|node| node.depth),
+            Some(GPU_HIERARCHY_DEPTH_STEP)
+        );
+        assert_eq!(
+            layout
+                .first()
+                .map(|node| node.flags as u32
+                    & (GPU_FLAG_DIRECTORY as u32 | GPU_FLAG_CONTAINER as u32)),
+            Some(GPU_FLAG_DIRECTORY as u32 | GPU_FLAG_CONTAINER as u32)
+        );
+        assert!(
+            layout
+                .iter()
+                .any(|node| node.depth > GPU_HIERARCHY_DEPTH_STEP),
+            "large-volume fallback avoidance must retain nested child blocks"
+        );
         assert_eq!(layout.len(), indices.len());
         assert_eq!(layout.len(), aggregates.len());
         assert!(
