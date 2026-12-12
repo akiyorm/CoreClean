@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "node scripts/tauri.js",
+    "build:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File src-tauri/windows/build-inno.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0"

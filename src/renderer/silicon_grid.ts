@@ -38,6 +38,10 @@ uniform float u_discharge_age;
 uniform float u_aspect_ratio;
 uniform float u_zoom;
 uniform float u_storage_style;
+uniform vec4 u_usb_treemap_bounds;
+uniform int u_usb_label_chars0[12];
+uniform int u_usb_label_chars1[12];
+uniform vec2 u_usb_label_lengths;
 uniform float u_storage_board;
 uniform float u_pitch;
 uniform float u_yaw;
@@ -73,6 +77,52 @@ float roundedBoxDistance(vec2 p, vec2 lower, vec2 upper, float radius) {
 
 float boxFill(float distanceToBox) {
   return 1.0 - smoothstep(-0.0015, 0.0015, distanceToBox);
+}
+
+// Dot-matrix stencil glyphs for the laser-stamped USB chip label. Bit index is
+// row * 5 + column counted from the top-left cell; entry 0 is blank.
+const uint USB_LABEL_GLYPHS[17] = uint[17](
+  0u, 0x1d18c631u, 0x1f07043eu, 0x1f17c62fu,
+  0x00003800u, 0x1d3ae62eu, 0x1c4210c4u, 0x3e17420fu,
+  0x1f07420fu, 0x108fa529u, 0x1f083c3fu, 0x1d18bc2eu,
+  0x0422221fu, 0x1d17462eu, 0x1d0f462eu, 0x231fc62eu,
+  0x2318d771u
+);
+
+// Rasterises one stencil line of the chip label. "origin" is the top-left corner
+// of the first character cell and "count" the number of glyph slots to draw.
+float usbStencilLine(
+  vec2 p,
+  vec2 origin,
+  vec2 cellSize,
+  float advance,
+  float count,
+  int lineIndex,
+  float aa
+) {
+  float mask = 0.0;
+  for (int slot = 0; slot < 12; slot++) {
+    if (float(slot) >= count) {
+      break;
+    }
+    int glyph = lineIndex == 0 ? u_usb_label_chars0[slot] : u_usb_label_chars1[slot];
+    if (glyph <= 0) {
+      continue;
+    }
+    vec2 local = (p - origin - vec2(float(slot) * advance, 0.0)) / cellSize;
+    if (local.x < 0.0 || local.y < 0.0 || local.x >= 1.0 || local.y >= 1.0) {
+      continue;
+    }
+    vec2 grid = local * vec2(5.0, 6.0);
+    vec2 cell = floor(grid);
+    uint bits = USB_LABEL_GLYPHS[glyph];
+    if (((bits >> uint(cell.y * 5.0 + cell.x)) & 1u) == 0u) {
+      continue;
+    }
+    float dotDistance = length(fract(grid) - 0.5) - 0.3;
+    mask = max(mask, 1.0 - smoothstep(-aa, aa, dotDistance));
+  }
+  return mask;
 }
 
 float boxStroke(float distanceToBox, float thickness) {
@@ -119,7 +169,7 @@ void main() {
   color += vec3(0.055, 0.070, 0.115) * minorGrid * 0.12;
   color += vec3(0.085, 0.105, 0.165) * majorGrid * 0.14;
   if (u_storage_board > 0.001) {
-    float isUsb = step(1.5, u_storage_style);
+    // Storage styles: 1 = M.2 SSD board, 2 = USB flash body, 3 = 3.5" HDD chassis.
     vec3 steelOuter = vec3(0.482, 0.576, 0.722);
     vec3 steelInner = vec3(0.306, 0.396, 0.541);
     vec3 pcbFill = vec3(0.041, 0.059, 0.098);
@@ -129,7 +179,7 @@ void main() {
     vec3 slateChip = vec3(0.118, 0.227, 0.373);
     vec3 boardColor = color;
 
-    if (isUsb < 0.5) {
+    if (u_storage_style < 1.5) {
       // M.2 NVMe 2280 blueprint, 1000 x 320 design space.
       vec2 p = worldPos * 180.0 + vec2(488.0, 70.0);
       float body = boxDistance(p, vec2(0.0, 0.0), vec2(930.0, 320.0));
@@ -208,7 +258,7 @@ void main() {
       boardColor = mix(boardColor, slateChip, fillMask(dram) * 0.42);
       boardColor += steelOuter * strokeMask(dram, 0.8);
       boardColor += steelInner * strokeMask(dram + 6.0, 0.55) * 0.9;
-    } else {
+    } else if (u_storage_style < 2.5) {
       // USB Type-A flash drive blueprint, 1000 x 340 design space.
       vec2 p = worldPos * 248.0 + vec2(471.0, 46.0);
       vec2 ringCenter = vec2(918.0, 170.0);
@@ -244,6 +294,392 @@ void main() {
       boardColor += steelInner * strokeMask(rails, 0.5) * 0.8;
       float cavity = boxDistance(p, vec2(278.0, 46.0), vec2(912.0, 294.0));
       boardColor += steelInner * strokeMask(cavity, 0.5) * 0.55;
+
+      // QFP logic chip and PCB traces. The treemap edges come from the live node
+      // bounds uniform, so the traces always land on the real Flash block edges;
+      // the plug junction (255) and the housing inner floor (317) are fixed.
+      float plugInnerX = 255.0;
+      float treemapLeftX = u_usb_treemap_bounds.x;
+      float treemapBottomY = u_usb_treemap_bounds.w;
+
+      vec3 chipFrame = vec3(0.416, 0.522, 0.690);
+      vec3 chipWire = vec3(0.290, 0.376, 0.522);
+      vec3 chipFill = vec3(0.078, 0.080, 0.130);
+      vec3 chipModule = vec3(0.290, 0.247, 0.400);
+      vec3 chipDeep = vec3(0.227, 0.196, 0.322);
+      vec3 chipAmber = vec3(0.561, 0.471, 0.337);
+
+      // 108 x 108 body centred on (376, 166) with four concentric outline frames
+      // at 2.8 unit steps.
+      float chipBody = boxDistance(p, vec2(322.0, 112.0), vec2(430.0, 220.0));
+      boardColor = mix(boardColor, chipFill, fillMask(chipBody) * 0.92);
+      boardColor += chipFrame * strokeMask(chipBody, 0.55);
+      boardColor += chipFrame * strokeMask(chipBody + 2.8, 0.5) * 0.8;
+      boardColor += chipFrame * strokeMask(chipBody + 5.6, 0.5) * 0.65;
+      boardColor += chipFrame * strokeMask(chipBody + 8.4, 0.5) * 0.5;
+
+      // 15 thin SMD pins per edge: 7.05 unit pitch, 7 units long, tips on
+      // x = 315 / 437 and y = 105 / 227.
+      float chipPins = 0.0;
+      for (int pin = 0; pin < 15; pin++) {
+        float pinX = 328.5 + float(pin) * 7.05;
+        chipPins += strokeMask(
+          boxDistance(p, vec2(pinX - 0.72, 105.0), vec2(pinX + 0.72, 112.0)), 0.35
+        );
+        chipPins += strokeMask(
+          boxDistance(p, vec2(pinX - 0.72, 220.0), vec2(pinX + 0.72, 227.0)), 0.35
+        );
+      }
+      for (int pin = 0; pin < 15; pin++) {
+        float pinY = 118.5 + float(pin) * 7.05;
+        chipPins += strokeMask(
+          boxDistance(p, vec2(315.0, pinY - 0.72), vec2(322.0, pinY + 0.72)), 0.35
+        );
+        chipPins += strokeMask(
+          boxDistance(p, vec2(430.0, pinY - 0.72), vec2(437.0, pinY + 0.72)), 0.35
+        );
+      }
+      boardColor += chipWire * clamp(chipPins, 0.0, 1.0) * 0.85;
+
+      // Silicon die, top left: divided column with three stacked blocks.
+      float dieTopLeft = boxDistance(p, vec2(335.2, 125.2), vec2(357.3, 164.3));
+      boardColor += chipFrame * strokeMask(dieTopLeft, 0.35) * 0.55;
+      float stackTop = boxDistance(p, vec2(336.9, 128.6), vec2(355.6, 139.65));
+      float stackMid = boxDistance(p, vec2(336.9, 142.2), vec2(355.6, 152.4));
+      float stackLow = boxDistance(p, vec2(336.9, 154.95), vec2(355.6, 162.6));
+      boardColor = mix(boardColor, chipWire, fillMask(stackTop) * 0.7);
+      boardColor = mix(boardColor, chipAmber, fillMask(stackMid) * 0.8);
+      boardColor = mix(boardColor, chipModule, fillMask(stackLow) * 0.75);
+      boardColor += chipFrame * strokeMask(min(min(stackTop, stackMid), stackLow), 0.3) * 0.5;
+
+      float amberDotA = boxDistance(p, vec2(361.55, 128.6), vec2(365.8, 132.75));
+      float amberDotB = boxDistance(p, vec2(361.55, 136.25), vec2(365.8, 140.5));
+      boardColor = mix(boardColor, chipAmber, fillMask(min(amberDotA, amberDotB)) * 0.85);
+
+      // Silicon die, top right: register block split by thin wire lines.
+      float registerBlock = boxDistance(p, vec2(373.45, 125.2), vec2(420.2, 162.6));
+      boardColor += chipFrame * strokeMask(registerBlock, 0.35) * 0.6;
+      float registerLines = 0.0;
+      for (int row = 1; row < 4; row++) {
+        float rowY = 125.2 + float(row) * 9.35;
+        registerLines += strokeMask(
+          boxDistance(p, vec2(373.45, rowY - 0.4), vec2(420.2, rowY + 0.4)), 0.3
+        );
+      }
+      for (int column = 1; column < 3; column++) {
+        float columnX = 373.45 + float(column) * 15.5833;
+        registerLines += strokeMask(
+          boxDistance(p, vec2(columnX - 0.4, 125.2), vec2(columnX + 0.4, 162.6)), 0.3
+        );
+      }
+      boardColor += chipWire * clamp(registerLines, 0.0, 1.0) * 0.6;
+
+      // Silicon die, bottom left: dark module block with three via dots, and three
+      // amber bars directly underneath.
+      float moduleBlock = boxDistance(p, vec2(339.45, 169.4), vec2(370.9, 200.85));
+      boardColor = mix(boardColor, chipDeep, fillMask(moduleBlock) * 0.8);
+      boardColor += chipFrame * strokeMask(moduleBlock, 0.35) * 0.55;
+      float moduleDots = 0.0;
+      for (int dot = 0; dot < 3; dot++) {
+        vec2 dotCenter = vec2(343.7, 176.2 + float(dot) * 11.05);
+        moduleDots += strokeMask(ellipseDistance(p - dotCenter, vec2(1.6, 1.6)), 0.5);
+      }
+      boardColor += chipFrame * clamp(moduleDots, 0.0, 1.0) * 0.9;
+
+      float amberBarA = boxDistance(p, vec2(339.45, 204.25), vec2(347.95, 209.35));
+      float amberBarB = boxDistance(p, vec2(350.5, 204.25), vec2(359.0, 209.35));
+      float amberBarC = boxDistance(p, vec2(361.55, 204.25), vec2(370.05, 209.35));
+      boardColor = mix(
+        boardColor, chipAmber, fillMask(min(min(amberBarA, amberBarB), amberBarC)) * 0.85
+      );
+
+      // Silicon die, bottom right: 6 x 6 cell wire grid.
+      float chipGrid = 0.0;
+      for (int line = 0; line <= 6; line++) {
+        float gridX = 376.0 + float(line) * 7.3667;
+        float gridY = 167.7 + float(line) * 6.9417;
+        chipGrid += strokeMask(
+          boxDistance(p, vec2(gridX - 0.4, 167.7), vec2(gridX + 0.4, 209.35)), 0.3
+        );
+        chipGrid += strokeMask(
+          boxDistance(p, vec2(376.0, gridY - 0.4), vec2(420.2, gridY + 0.4)), 0.3
+        );
+      }
+      boardColor += chipWire * clamp(chipGrid, 0.0, 1.0) * 0.55;
+
+      // Laser-stamped package label laid over the uniform cell matrix:
+      // "USB-{TOTAL_MB}M" above "{YY}{WW}A". The stamp fades out once the glyph
+      // columns drop below a few pixels so the overview stays clean.
+      vec2 labelCenter = vec2(384.0, 180.0);
+      vec2 labelCell = vec2(4.2, 4.9);
+      float labelAdvance = 5.2;
+      float labelGap = 7.4;
+      float labelPixel = max(fwidth(p).x, fwidth(p).y);
+      float labelFade = smoothstep(3.2, 6.5, labelCell.y / max(labelPixel, 0.0001));
+      float labelAA = clamp(labelPixel / labelCell.x, 0.02, 0.25);
+      float label0 = u_usb_label_lengths.x;
+      float label1 = u_usb_label_lengths.y;
+      float chipLabel = 0.0;
+      if (label0 > 0.0) {
+        vec2 origin = vec2(
+          labelCenter.x - label0 * labelAdvance * 0.5,
+          labelCenter.y - labelGap * 0.5 - labelCell.y * 0.5
+        );
+        chipLabel = max(
+          chipLabel, usbStencilLine(p, origin, labelCell, labelAdvance, label0, 0, labelAA)
+        );
+      }
+      if (label1 > 0.0) {
+        vec2 origin = vec2(
+          labelCenter.x - label1 * labelAdvance * 0.5,
+          labelCenter.y + labelGap * 0.5 - labelCell.y * 0.5
+        );
+        chipLabel = max(
+          chipLabel, usbStencilLine(p, origin, labelCell, labelAdvance, label1, 1, labelAA)
+        );
+      }
+      boardColor += chipFrame * chipLabel * labelFade;
+
+      // Left bus: 11 middle pins fan out to the plug junction. The upper three
+      // break 45 degrees up at x = 288, the middle five run straight, the lower
+      // three break 45 degrees down. Every run ends exactly on x = 255.
+      float leftBus = 0.0;
+      for (int trace = 0; trace < 11; trace++) {
+        int pin = trace + 2;
+        float pinY = 118.5 + float(pin) * 7.05;
+        float shiftY = 0.0;
+        if (pin <= 4) {
+          shiftY = -10.0;
+        }
+        if (pin >= 10) {
+          shiftY = 10.0;
+        }
+        float runEnd = shiftY == 0.0 ? 315.0 : 278.0;
+        leftBus += strokeMask(
+          boxDistance(p, vec2(plugInnerX, pinY + shiftY - 0.9), vec2(runEnd, pinY + shiftY + 0.9)),
+          0.4
+        );
+        if (shiftY != 0.0) {
+          leftBus += strokeMask(
+            boxDistance(p, vec2(288.0, pinY - 0.9), vec2(315.0, pinY + 0.9)), 0.4
+          );
+          vec2 leftDiagDirection = normalize(vec2(-10.0, shiftY));
+          vec2 leftDiagPerp = vec2(-leftDiagDirection.y, leftDiagDirection.x);
+          vec2 leftDiagMid = vec2(283.0, pinY + shiftY * 0.5);
+          vec2 leftDiagLocal = vec2(
+            dot(p - leftDiagMid, leftDiagDirection),
+            dot(p - leftDiagMid, leftDiagPerp)
+          );
+          leftBus += strokeMask(
+            boxDistance(leftDiagLocal, vec2(-7.07, -0.9), vec2(7.07, 0.9)), 0.4
+          );
+        }
+      }
+      boardColor += chipWire * clamp(leftBus, 0.0, 1.0) * 0.85;
+
+      // Right bus: 13 pins fan out straight into the treemap left edge with the
+      // same up / straight / down symmetry, breaking at x = 464.
+      float rightBus = 0.0;
+      for (int trace = 0; trace < 13; trace++) {
+        int pin = trace + 1;
+        float pinY = 118.5 + float(pin) * 7.05;
+        float shiftY = 0.0;
+        if (pin <= 3) {
+          shiftY = -10.0;
+        }
+        if (pin >= 11) {
+          shiftY = 10.0;
+        }
+        float runStart = shiftY == 0.0 ? 437.0 : 474.0;
+        rightBus += strokeMask(
+          boxDistance(p, vec2(runStart, pinY + shiftY - 0.9), vec2(treemapLeftX, pinY + shiftY + 0.9)),
+          0.4
+        );
+        if (shiftY != 0.0) {
+          rightBus += strokeMask(
+            boxDistance(p, vec2(437.0, pinY - 0.9), vec2(464.0, pinY + 0.9)), 0.4
+          );
+          vec2 rightDiagDirection = normalize(vec2(10.0, shiftY));
+          vec2 rightDiagPerp = vec2(-rightDiagDirection.y, rightDiagDirection.x);
+          vec2 rightDiagMid = vec2(469.0, pinY + shiftY * 0.5);
+          vec2 rightDiagLocal = vec2(
+            dot(p - rightDiagMid, rightDiagDirection),
+            dot(p - rightDiagMid, rightDiagPerp)
+          );
+          rightBus += strokeMask(
+            boxDistance(rightDiagLocal, vec2(-7.07, -0.9), vec2(7.07, 0.9)), 0.4
+          );
+        }
+      }
+      boardColor += chipWire * clamp(rightBus, 0.0, 1.0) * 0.85;
+
+      // Bottom bus: four pins drop straight onto the housing inner floor (317);
+      // the next five stay inside the cavity (272 .. 286), turn 90 degrees right,
+      // then turn 90 degrees up into the treemap bottom edge.
+      float bottomBus = 0.0;
+      for (int wire = 0; wire < 9; wire++) {
+        float pinX = 328.5 + float(wire + 1) * 7.05;
+        if (wire < 4) {
+          bottomBus += strokeMask(
+            boxDistance(p, vec2(pinX - 0.9, 227.0), vec2(pinX + 0.9, 317.0)), 0.4
+          );
+        } else {
+          float laneY = 272.0 + float(wire - 4) * 3.5;
+          float targetX = 548.0 + float(wire - 4) * 9.0;
+          bottomBus += strokeMask(
+            boxDistance(p, vec2(pinX - 0.9, 227.0), vec2(pinX + 0.9, laneY + 0.9)), 0.4
+          );
+          bottomBus += strokeMask(
+            boxDistance(p, vec2(pinX - 0.9, laneY - 0.9), vec2(targetX + 0.9, laneY + 0.9)), 0.4
+          );
+          bottomBus += strokeMask(
+            boxDistance(p, vec2(targetX - 0.9, treemapBottomY), vec2(targetX + 0.9, laneY + 0.9)),
+            0.4
+          );
+        }
+      }
+      boardColor += chipWire * clamp(bottomBus, 0.0, 1.0) * 0.85;
+    }
+
+    if (u_storage_style >= 2.5) {
+      // 3.5" HDD top view, 1000 x 660 design space, following the approved sketch:
+      // treemap window on the left, platter on the right, actuator arm below it.
+      vec2 p = worldPos * 248.0 + vec2(104.0, 232.0);
+      vec2 platterCenter = vec2(690.0, 338.0);
+      vec2 radial = p - platterCenter;
+      float platterRadius = length(radial);
+
+      float chassis = roundedBoxDistance(p, vec2(10.0, 10.0), vec2(990.0, 650.0), 22.0);
+      boardColor = mix(boardColor, pcbFill, fillMask(chassis) * 0.94);
+      boardColor += steelOuter * strokeMask(chassis, 0.9);
+      boardColor += steelInner * strokeMask(chassis + 14.0, 0.5) * 0.55;
+
+      float platterRim = platterRadius - 254.0;
+      float platterRimInner = platterRadius - 243.0;
+      float platterRing = platterRadius - 200.0;
+      boardColor += steelOuter * strokeMask(platterRim, 0.85);
+      boardColor += steelInner * strokeMask(platterRimInner, 0.45) * 0.7;
+      boardColor += steelInner * strokeMask(platterRing, 0.5) * 0.35;
+
+      float hubOuter = platterRadius - 82.0;
+      float hubRing = platterRadius - 56.0;
+      float hubCenter = platterRadius - 20.0;
+      boardColor = mix(boardColor, padFill, fillMask(hubOuter) * 0.5);
+      boardColor += steelOuter * strokeMask(hubOuter, 0.75);
+      boardColor += steelInner * strokeMask(hubRing, 0.5) * 0.8;
+      boardColor = mix(boardColor, vec3(0.012, 0.020, 0.033), fillMask(hubCenter) * 0.9);
+      boardColor += steelInner * strokeMask(hubCenter, 0.5) * 0.7;
+
+      float clampScrews = min(
+        min(length(radial - vec2(42.0, 42.0)), length(radial - vec2(-42.0, 42.0))),
+        min(length(radial - vec2(42.0, -42.0)), length(radial - vec2(-42.0, -42.0)))
+      ) - 9.0;
+      boardColor = mix(boardColor, padFill, fillMask(clampScrews) * 0.6);
+      boardColor += steelInner * strokeMask(clampScrews, 0.45) * 0.85;
+
+      vec2 pivot = vec2(428.0, 521.0);
+      vec2 armDirection = normalize(vec2(176.0, -124.0));
+      vec2 armLocal = vec2(
+        dot(p - pivot, armDirection),
+        dot(p - pivot, vec2(-armDirection.y, armDirection.x))
+      );
+      float armBase = boxDistance(armLocal, vec2(0.0, -15.0), vec2(86.0, 15.0));
+      float armTip = boxDistance(armLocal, vec2(70.0, -9.0), vec2(196.0, 9.0));
+      float armBody = min(armBase, armTip);
+      float armHead = length(armLocal - vec2(206.0, 0.0)) - 15.0;
+      float pivotHousing = length(p - pivot) - 40.0;
+      float actuator = min(min(armBody, armHead), pivotHousing);
+      boardColor = mix(boardColor, vec3(0.052, 0.070, 0.100), fillMask(actuator) * 0.9);
+      boardColor += steelOuter * strokeMask(armBody, 0.6);
+      boardColor += steelOuter * strokeMask(armHead, 0.55);
+      boardColor += steelOuter * strokeMask(pivotHousing, 0.7);
+      boardColor += steelInner * strokeMask(pivotHousing + 10.0, 0.45) * 0.7;
+
+      vec2 pivotScrewA = pivot + vec2(-19.0, -6.0);
+      vec2 pivotScrewB = pivot + vec2(19.0, -6.0);
+      vec2 pivotScrewC = pivot + vec2(0.0, 21.0);
+      float pivotScrews = min(
+        length(p - pivotScrewA),
+        min(length(p - pivotScrewB), length(p - pivotScrewC))
+      ) - 7.0;
+      boardColor = mix(boardColor, padFill, fillMask(pivotScrews) * 0.7);
+      boardColor += steelInner * strokeMask(pivotScrews, 0.45) * 0.8;
+
+      float actuatorBracket = roundedBoxDistance(p, vec2(343.0, 528.0), vec2(486.0, 624.0), 24.0);
+      boardColor += steelInner * strokeMask(actuatorBracket, 0.5) * 0.6;
+
+      float dataWindow = roundedBoxDistance(p, vec2(78.0, 206.0), vec2(378.0, 506.0), 6.0);
+      boardColor = mix(boardColor, vec3(0.030, 0.042, 0.062), fillMask(dataWindow) * 0.35);
+      boardColor += steelOuter * strokeMask(dataWindow, 0.85);
+      boardColor += steelInner * strokeMask(dataWindow - 5.0, 0.45) * 0.7;
+
+      float screwTopLeft = length(p - vec2(40.0, 28.0)) - 16.0;
+      float screwTopRight = length(p - vec2(957.0, 28.0)) - 16.0;
+      float screwBottomLeft = length(p - vec2(40.0, 629.0)) - 16.0;
+      float screwBottomRight = length(p - vec2(957.0, 629.0)) - 16.0;
+      float screws = min(
+        min(screwTopLeft, screwTopRight),
+        min(screwBottomLeft, screwBottomRight)
+      );
+      boardColor = mix(boardColor, padFill, fillMask(screws) * 0.9);
+      boardColor += steelOuter * strokeMask(screws, 0.55) * 0.9;
+      boardColor += steelInner * strokeMask(screws + 6.0, 0.4) * 0.7;
+
+      float slotTopLeft = min(
+        boxDistance(p, vec2(29.0, 26.5), vec2(51.0, 29.5)),
+        boxDistance(p, vec2(38.5, 17.0), vec2(41.5, 39.0))
+      );
+      float slotTopRight = min(
+        boxDistance(p, vec2(946.0, 26.5), vec2(968.0, 29.5)),
+        boxDistance(p, vec2(955.5, 17.0), vec2(958.5, 39.0))
+      );
+      float slotBottomLeft = min(
+        boxDistance(p, vec2(29.0, 627.5), vec2(51.0, 630.5)),
+        boxDistance(p, vec2(38.5, 618.0), vec2(41.5, 640.0))
+      );
+      float slotBottomRight = min(
+        boxDistance(p, vec2(946.0, 627.5), vec2(968.0, 630.5)),
+        boxDistance(p, vec2(955.5, 618.0), vec2(958.5, 640.0))
+      );
+      float screwSlots = min(
+        min(slotTopLeft, slotTopRight),
+        min(slotBottomLeft, slotBottomRight)
+      );
+      boardColor += steelInner * strokeMask(screwSlots, 0.4) * 0.85;
+
+      // SATA data and power edge connector, styled after the M.2 gold pads so the
+      // drive reads as the same hardware family as the SSD board.
+      float connectorBay = roundedBoxDistance(p, vec2(56.0, 594.0), vec2(330.0, 644.0), 8.0);
+      boardColor = mix(boardColor, padFill, fillMask(connectorBay) * 0.92);
+      boardColor += steelOuter * strokeMask(connectorBay, 0.65);
+      boardColor += steelInner * strokeMask(connectorBay + 5.0, 0.4) * 0.6;
+
+      float goldFill = 0.0;
+      float goldEdge = 0.0;
+      for (int pad = 0; pad < 7; pad++) {
+        float padX = 72.0 + float(pad) * 18.0;
+        float padDistance = boxDistance(p, vec2(padX, 606.0), vec2(padX + 11.0, 630.0));
+        goldFill += fillMask(padDistance);
+        goldEdge += strokeMask(padDistance, 0.55);
+      }
+      for (int pad = 0; pad < 5; pad++) {
+        float padX = 216.0 + float(pad) * 20.0;
+        float padDistance = boxDistance(p, vec2(padX, 602.0), vec2(padX + 14.0, 634.0));
+        goldFill += fillMask(padDistance);
+        goldEdge += strokeMask(padDistance, 0.55);
+      }
+      boardColor = mix(boardColor, goldTint, clamp(goldFill, 0.0, 1.0) * 0.55);
+      boardColor += goldRim * clamp(goldEdge, 0.0, 1.0) * 0.78;
+
+      float barcodeStrip = 0.0;
+      for (int bar = 0; bar < 6; bar++) {
+        float barX = 372.0 + float(bar) * 7.2;
+        barcodeStrip += fillMask(boxDistance(p, vec2(barX, 632.0), vec2(barX + 3.4, 646.0)));
+      }
+      boardColor = mix(boardColor, steelInner, clamp(barcodeStrip, 0.0, 1.0) * 0.75);
+
+      float ventSlot = roundedBoxDistance(p, vec2(540.0, 632.0), vec2(950.0, 646.0), 6.0);
+      boardColor += steelInner * strokeMask(ventSlot, 0.5) * 0.7;
     }
 
     color = mix(color, boardColor, u_storage_board);
@@ -602,6 +1038,58 @@ const STORAGE_SSD_DESIGN_ORIGIN_Y = 70;
 const STORAGE_USB_DESIGN_SCALE = 248;
 const STORAGE_USB_DESIGN_ORIGIN_X = 471;
 const STORAGE_USB_DESIGN_ORIGIN_Y = 46;
+const STORAGE_HDD_DESIGN_SCALE = 248;
+const STORAGE_HDD_DESIGN_ORIGIN_X = 104;
+const STORAGE_HDD_DESIGN_ORIGIN_Y = 232;
+// Fallback USB treemap bounds in design space (minX, minY, maxX, maxY) used until
+// the first visible node buffer arrives and the live bounds replace them.
+const USB_TREEMAP_BOUNDS_DEFAULT: readonly [number, number, number, number] = [
+  501.5, 75.0, 706.6, 257.5,
+];
+// Stencil slots per chip label line; the shader keeps a matching 12 entry array.
+const USB_CHIP_LABEL_SLOTS = 12;
+// Glyph ids shared with the background shader dot-matrix table.
+const USB_CHIP_GLYPHS: Readonly<Record<string, number>> = {
+  U: 1,
+  S: 2,
+  B: 3,
+  "-": 4,
+  "0": 5,
+  "1": 6,
+  "2": 7,
+  "3": 8,
+  "4": 9,
+  "5": 10,
+  "6": 11,
+  "7": 12,
+  "8": 13,
+  "9": 14,
+  A: 15,
+  M: 16,
+};
+
+/** Encodes one chip label line into stencil slot ids and returns its length. */
+function encodeUsbChipLabel(text: string, slots: Int32Array): number {
+  const length = Math.min(text.length, slots.length);
+  slots.fill(0);
+  for (let index = 0; index < length; index += 1) {
+    slots[index] = USB_CHIP_GLYPHS[text[index]] ?? 0;
+  }
+  return length;
+}
+
+/** Returns the two digit ISO year plus two digit ISO week stamp, e.g. "2649A". */
+function usbChipWeekStamp(now: Date): string {
+  const thursday = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  const weekday = thursday.getUTCDay() || 7;
+  thursday.setUTCDate(thursday.getUTCDate() + 4 - weekday);
+  const isoYear = thursday.getUTCFullYear();
+  const week = Math.ceil(
+    ((thursday.getTime() - Date.UTC(isoYear, 0, 1)) / 86_400_000 + 1) / 7
+  );
+  return String(isoYear % 100).padStart(2, "0") + String(week).padStart(2, "0") + "A";
+}
+
 // The drive plate is drawn above the die, so the overview fit reserves a strip
 // for it instead of letting it collide with the floating HUD.
 const DRIVE_LABEL_RESERVE_CSS = 56;
@@ -617,10 +1105,23 @@ interface StorageBoardFrame {
 
 function storageBoardFrame(storageStyle: number): StorageBoardFrame {
   const isUsb = storageStyle === 2;
-  const scale = isUsb ? STORAGE_USB_DESIGN_SCALE : STORAGE_SSD_DESIGN_SCALE;
-  const originX = isUsb ? STORAGE_USB_DESIGN_ORIGIN_X : STORAGE_SSD_DESIGN_ORIGIN_X;
-  const originY = isUsb ? STORAGE_USB_DESIGN_ORIGIN_Y : STORAGE_SSD_DESIGN_ORIGIN_Y;
-  const designHeight = isUsb ? 340 : 320;
+  const isHdd = storageStyle === 3;
+  const scale = isUsb
+    ? STORAGE_USB_DESIGN_SCALE
+    : isHdd
+      ? STORAGE_HDD_DESIGN_SCALE
+      : STORAGE_SSD_DESIGN_SCALE;
+  const originX = isUsb
+    ? STORAGE_USB_DESIGN_ORIGIN_X
+    : isHdd
+      ? STORAGE_HDD_DESIGN_ORIGIN_X
+      : STORAGE_SSD_DESIGN_ORIGIN_X;
+  const originY = isUsb
+    ? STORAGE_USB_DESIGN_ORIGIN_Y
+    : isHdd
+      ? STORAGE_HDD_DESIGN_ORIGIN_Y
+      : STORAGE_SSD_DESIGN_ORIGIN_Y;
+  const designHeight = isUsb ? 340 : isHdd ? 660 : 320;
   return {
     centerX: (500 - originX) / scale,
     topY: -originY / scale,
@@ -884,6 +1385,10 @@ export class SiliconGridRenderer {
   private backgroundZoomLoc: WebGLUniformLocation | null = null;
   private backgroundStorageStyleLoc: WebGLUniformLocation | null = null;
   private backgroundStorageBoardLoc: WebGLUniformLocation | null = null;
+  private backgroundUsbTreemapBoundsLoc: WebGLUniformLocation | null = null;
+  private backgroundUsbLabelChars0Loc: WebGLUniformLocation | null = null;
+  private backgroundUsbLabelChars1Loc: WebGLUniformLocation | null = null;
+  private backgroundUsbLabelLengthsLoc: WebGLUniformLocation | null = null;
   private backgroundPitchLoc: WebGLUniformLocation | null = null;
   private backgroundYawLoc: WebGLUniformLocation | null = null;
   private nodeResolutionLoc: WebGLUniformLocation | null = null;
@@ -910,6 +1415,15 @@ export class SiliconGridRenderer {
   private nodeHeightCapacityBytes = 8192 * Float32Array.BYTES_PER_ELEMENT;
   private instanceCount = 0;
   private sourceInstanceData: Float32Array | null = null;
+  private usbTreemapBounds: [number, number, number, number] = [
+    USB_TREEMAP_BOUNDS_DEFAULT[0],
+    USB_TREEMAP_BOUNDS_DEFAULT[1],
+    USB_TREEMAP_BOUNDS_DEFAULT[2],
+    USB_TREEMAP_BOUNDS_DEFAULT[3],
+  ];
+  private usbChipLabelChars0 = new Int32Array(USB_CHIP_LABEL_SLOTS);
+  private usbChipLabelChars1 = new Int32Array(USB_CHIP_LABEL_SLOTS);
+  private usbChipLabelLengths: [number, number] = [0, 0];
   private sourceNodeIndices: number[] | null = null;
   private sourceNodeMetadata: GpuNodeMetadata[] | null = null;
   private instanceData: Float32Array | null = null;
@@ -1104,11 +1618,18 @@ export class SiliconGridRenderer {
       this.driveTitle = "";
       this.driveDetails = "";
       this.storageStyle = 0;
+      this.usbChipLabelLengths = [0, 0];
       this.overlayDirty = true;
       return;
     }
     const nextStorageStyle =
-      info.drive_type === "SSD" ? 1 : info.drive_type === "USB Flash" ? 2 : 0;
+      info.drive_type === "SSD"
+        ? 1
+        : info.drive_type === "USB Flash"
+          ? 2
+          : info.drive_type === "HDD"
+            ? 3
+            : 0;
     const storageStyleChanged = nextStorageStyle !== this.storageStyle;
     this.storageStyle = nextStorageStyle;
     this.driveTitle = info.title || info.model_code || info.volume;
@@ -1123,6 +1644,18 @@ export class SiliconGridRenderer {
     if (storageStyleChanged && this.focusPath === null) {
       this.returnToOverview();
     }
+    this.updateUsbChipLabel(info.total_bytes, new Date());
+  }
+
+  /**
+   * Pumps the dynamically stamped QFP package label: total capacity in binary
+   * MiB on the first line, ISO year and week code on the second.
+   */
+  private updateUsbChipLabel(totalBytes: number, now: Date): void {
+    const totalMebibytes = Math.max(0, Math.round(totalBytes / (1024 * 1024)));
+    const length0 = encodeUsbChipLabel("USB-" + totalMebibytes + "M", this.usbChipLabelChars0);
+    const length1 = encodeUsbChipLabel(usbChipWeekStamp(now), this.usbChipLabelChars1);
+    this.usbChipLabelLengths = [length0, length1];
   }
 
   public drillInto(node: GpuNodeRect, path: string): void {
@@ -1508,6 +2041,22 @@ export class SiliconGridRenderer {
     this.backgroundZoomLoc = gl.getUniformLocation(this.backgroundProgram, "u_zoom");
     this.backgroundStorageStyleLoc = gl.getUniformLocation(this.backgroundProgram, "u_storage_style");
     this.backgroundStorageBoardLoc = gl.getUniformLocation(this.backgroundProgram, "u_storage_board");
+    this.backgroundUsbTreemapBoundsLoc = gl.getUniformLocation(
+      this.backgroundProgram,
+      "u_usb_treemap_bounds"
+    );
+    this.backgroundUsbLabelChars0Loc = gl.getUniformLocation(
+      this.backgroundProgram,
+      "u_usb_label_chars0"
+    );
+    this.backgroundUsbLabelChars1Loc = gl.getUniformLocation(
+      this.backgroundProgram,
+      "u_usb_label_chars1"
+    );
+    this.backgroundUsbLabelLengthsLoc = gl.getUniformLocation(
+      this.backgroundProgram,
+      "u_usb_label_lengths"
+    );
     this.backgroundPitchLoc = gl.getUniformLocation(this.backgroundProgram, "u_pitch");
     this.backgroundYawLoc = gl.getUniformLocation(this.backgroundProgram, "u_yaw");
     this.nodeResolutionLoc = gl.getUniformLocation(this.nodeProgram, "u_resolution");
@@ -2163,6 +2712,7 @@ export class SiliconGridRenderer {
       throw new Error("Visible GPU metadata count does not match the node buffer.");
     }
     this.sourceInstanceData = instanceData;
+    this.updateUsbTreemapBounds(instanceData);
     this.sourceNodeIndices = metadataBuffers.indices;
     this.sourceNodeMetadata = metadata;
     this.rebuildFilteredInstances();
@@ -2172,6 +2722,45 @@ export class SiliconGridRenderer {
       this.pendingFocusNodeIndex = null;
       this.focusIndexedNode(pending);
     }
+  }
+
+  /**
+   * Converts the outer bounds of the visible node buffer into the USB design space
+   * so the shader can anchor the chip traces on the real treemap edges.
+   */
+  private updateUsbTreemapBounds(instanceData: Float32Array): void {
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (let offset = 0; offset < instanceData.length; offset += GPU_NODE_FLOATS) {
+      const width = instanceData[offset + 2];
+      const height = instanceData[offset + 3];
+      if (!(width > 0) || !(height > 0)) {
+        continue;
+      }
+      const x = instanceData[offset];
+      const y = instanceData[offset + 1];
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x + width);
+      maxY = Math.max(maxY, y + height);
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+      this.usbTreemapBounds = [
+        USB_TREEMAP_BOUNDS_DEFAULT[0],
+        USB_TREEMAP_BOUNDS_DEFAULT[1],
+        USB_TREEMAP_BOUNDS_DEFAULT[2],
+        USB_TREEMAP_BOUNDS_DEFAULT[3],
+      ];
+      return;
+    }
+    this.usbTreemapBounds = [
+      STORAGE_USB_DESIGN_ORIGIN_X + minX * STORAGE_USB_DESIGN_SCALE,
+      STORAGE_USB_DESIGN_ORIGIN_Y + minY * STORAGE_USB_DESIGN_SCALE,
+      STORAGE_USB_DESIGN_ORIGIN_X + maxX * STORAGE_USB_DESIGN_SCALE,
+      STORAGE_USB_DESIGN_ORIGIN_Y + maxY * STORAGE_USB_DESIGN_SCALE,
+    ];
   }
 
   private renderFrame(nowMs: number): void {
@@ -2306,6 +2895,17 @@ export class SiliconGridRenderer {
     const storageBoardStrength = this.getStorageBoardStrength();
     gl.uniform1f(this.backgroundStorageStyleLoc, this.storageStyle);
     gl.uniform1f(this.backgroundStorageBoardLoc, storageBoardStrength);
+    gl.uniform4f(
+      this.backgroundUsbTreemapBoundsLoc,
+      ...this.usbTreemapBounds
+    );
+    gl.uniform1iv(this.backgroundUsbLabelChars0Loc, this.usbChipLabelChars0);
+    gl.uniform1iv(this.backgroundUsbLabelChars1Loc, this.usbChipLabelChars1);
+    gl.uniform2f(
+      this.backgroundUsbLabelLengthsLoc,
+      this.usbChipLabelLengths[0],
+      this.usbChipLabelLengths[1]
+    );
     gl.uniform1f(this.backgroundPitchLoc, this.cameraPitch);
     gl.uniform1f(this.backgroundYawLoc, this.cameraYaw);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
