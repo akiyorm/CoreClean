@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod cleaner;
 pub mod cli;
+pub mod detect;
 pub mod duplicates;
 pub mod gpu_layout;
 pub mod health;

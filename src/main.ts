@@ -240,6 +240,7 @@ interface CleanerRuleView {
   ruleId: string;
   name: string;
   category: string;
+  group: string | null;
   description: string;
   defaultEnabled: boolean;
   enabled: boolean;
@@ -275,6 +276,13 @@ interface LayoutStatus {
 }
 
 const MEBIBYTE = 1024 * 1024;
+const CLEANER_CATEGORY_ORDER = [
+  "Windows System",
+  "Windows Metro Cache",
+  "Web Browser Cache",
+  "Other Applications",
+  "Drivers",
+];
 const SCAN_SUMMARY_TOAST_MS = 15_000;
 const MAP_NOTIFICATION_TOAST_MS = 8_000;
 const MAP_REFRESH_INTERVAL_MS = 180_000;
@@ -366,6 +374,8 @@ class HudController {
   private readonly drawerMetricsEl: HTMLElement;
   private readonly drawerRulesEl: HTMLElement;
   private readonly closeDrawerBtnEl: HTMLButtonElement;
+  private readonly settingsDrawerEl: HTMLElement;
+  private readonly closeSettingsBtnEl: HTMLButtonElement;
   private readonly refreshPreviewBtnEl: HTMLButtonElement;
   private readonly executeCleanBtnEl: HTMLButtonElement;
   private readonly confirmCleanPanelEl: HTMLElement;
@@ -426,10 +436,15 @@ class HudController {
   private readonly dupScanBtnEl: HTMLButtonElement;
   private readonly dupHashBtnEl: HTMLButtonElement;
   private readonly dupPanelEl: HTMLDetailsElement;
-  private readonly rulesListEl: HTMLElement;
-  private readonly refreshRulesBtnEl: HTMLButtonElement;
+  private readonly groupsEl: HTMLElement;
+  private readonly settingsSummaryLineEl: HTMLElement;
+  private readonly scanRulesBtnEl: HTMLButtonElement;
+  private readonly selectAllRulesBtnEl: HTMLButtonElement;
+  private readonly selectNoneRulesBtnEl: HTMLButtonElement;
   private readonly resetRulesBtnEl: HTMLButtonElement;
-  private readonly rulesPanelEl: HTMLDetailsElement;
+  private settingsRules: CleanerRuleView[] = [];
+  private settingsScanStats = new Map<string, RuleCleanSummary>();
+  private readonly collapsedCleanerGroups = new Set<string>();
   private readonly layoutStatusEl: HTMLElement;
   private readonly volumeHealthPanelEl: HTMLDetailsElement;
   private readonly volumeHealthMetricsEl: HTMLElement;
@@ -486,6 +501,8 @@ class HudController {
     const drawerMetricsEl = document.getElementById("drawer-metrics");
     const drawerRulesEl = document.getElementById("drawer-rules");
     const closeDrawerBtnEl = document.getElementById("btn-drawer-close");
+    const settingsDrawerEl = document.getElementById("settings-drawer");
+    const closeSettingsBtnEl = document.getElementById("btn-settings-close");
     const refreshPreviewBtnEl = document.getElementById("btn-refresh-preview");
     const executeCleanBtnEl = document.getElementById("btn-execute-clean");
     const confirmCleanPanelEl = document.getElementById("confirm-clean-panel");
@@ -543,10 +560,12 @@ class HudController {
     const dupScanBtnEl = document.getElementById("btn-dup-scan");
     const dupHashBtnEl = document.getElementById("btn-dup-hash");
     const dupPanelEl = document.getElementById("duplicate-panel");
-    const rulesListEl = document.getElementById("cleaner-rules-list");
-    const refreshRulesBtnEl = document.getElementById("btn-refresh-rules");
+    const groupsEl = document.getElementById("cleaner-groups");
+    const settingsSummaryLineEl = document.getElementById("settings-summary-line");
+    const scanRulesBtnEl = document.getElementById("btn-scan-rules");
+    const selectAllRulesBtnEl = document.getElementById("btn-select-all-rules");
+    const selectNoneRulesBtnEl = document.getElementById("btn-select-none-rules");
     const resetRulesBtnEl = document.getElementById("btn-reset-rules");
-    const rulesPanelEl = document.getElementById("cleaner-rules-panel");
     const layoutStatusEl = document.getElementById("layout-status");
     const volumeHealthPanelEl = document.getElementById("volume-health-panel");
     const volumeHealthMetricsEl = document.getElementById("volume-health-metrics");
@@ -566,6 +585,8 @@ class HudController {
       !drawerMetricsEl ||
       !drawerRulesEl ||
       !(closeDrawerBtnEl instanceof HTMLButtonElement) ||
+      !settingsDrawerEl ||
+      !(closeSettingsBtnEl instanceof HTMLButtonElement) ||
       !(refreshPreviewBtnEl instanceof HTMLButtonElement) ||
       !(executeCleanBtnEl instanceof HTMLButtonElement) ||
       !confirmCleanPanelEl ||
@@ -627,10 +648,12 @@ class HudController {
       !(dupScanBtnEl instanceof HTMLButtonElement) ||
       !(dupHashBtnEl instanceof HTMLButtonElement) ||
       !(dupPanelEl instanceof HTMLDetailsElement) ||
-      !rulesListEl ||
-      !(refreshRulesBtnEl instanceof HTMLButtonElement) ||
+      !groupsEl ||
+      !settingsSummaryLineEl ||
+      !(scanRulesBtnEl instanceof HTMLButtonElement) ||
+      !(selectAllRulesBtnEl instanceof HTMLButtonElement) ||
+      !(selectNoneRulesBtnEl instanceof HTMLButtonElement) ||
       !(resetRulesBtnEl instanceof HTMLButtonElement) ||
-      !(rulesPanelEl instanceof HTMLDetailsElement) ||
       !layoutStatusEl ||
       !(volumeHealthPanelEl instanceof HTMLDetailsElement) ||
       !volumeHealthMetricsEl ||
@@ -648,6 +671,8 @@ class HudController {
     this.drawerMetricsEl = drawerMetricsEl;
     this.drawerRulesEl = drawerRulesEl;
     this.closeDrawerBtnEl = closeDrawerBtnEl;
+    this.settingsDrawerEl = settingsDrawerEl;
+    this.closeSettingsBtnEl = closeSettingsBtnEl;
     this.refreshPreviewBtnEl = refreshPreviewBtnEl;
     this.executeCleanBtnEl = executeCleanBtnEl;
     this.confirmCleanPanelEl = confirmCleanPanelEl;
@@ -705,10 +730,12 @@ class HudController {
     this.dupScanBtnEl = dupScanBtnEl;
     this.dupHashBtnEl = dupHashBtnEl;
     this.dupPanelEl = dupPanelEl;
-    this.rulesListEl = rulesListEl;
-    this.refreshRulesBtnEl = refreshRulesBtnEl;
+    this.groupsEl = groupsEl;
+    this.settingsSummaryLineEl = settingsSummaryLineEl;
+    this.scanRulesBtnEl = scanRulesBtnEl;
+    this.selectAllRulesBtnEl = selectAllRulesBtnEl;
+    this.selectNoneRulesBtnEl = selectNoneRulesBtnEl;
     this.resetRulesBtnEl = resetRulesBtnEl;
-    this.rulesPanelEl = rulesPanelEl;
     this.layoutStatusEl = layoutStatusEl;
     this.volumeHealthPanelEl = volumeHealthPanelEl;
     this.volumeHealthMetricsEl = volumeHealthMetricsEl;
@@ -731,11 +758,10 @@ class HudController {
       void this.runVolumeScan();
     });
     auditToggleBtn.addEventListener("click", () => {
-      this.drawerEl.hidden = !this.drawerEl.hidden;
-      this.auditPanelEl.open = true;
-      if (!this.drawerEl.hidden) {
-        void this.refreshAuditHistory();
-        void this.refreshScanDiff();
+      this.settingsDrawerEl.hidden = !this.settingsDrawerEl.hidden;
+      if (!this.settingsDrawerEl.hidden) {
+        this.drawerEl.hidden = true;
+        void this.refreshCleanerRules();
       }
     });
 
@@ -788,13 +814,14 @@ class HudController {
     this.dupHashBtnEl.addEventListener("click", () => {
       void this.hashDuplicates();
     });
-    this.rulesPanelEl.addEventListener("toggle", () => {
-      if (this.rulesPanelEl.open) {
-        void this.refreshCleanerRules();
-      }
+    this.scanRulesBtnEl.addEventListener("click", () => {
+      void this.scanSettingsRules();
     });
-    this.refreshRulesBtnEl.addEventListener("click", () => {
-      void this.refreshCleanerRules();
+    this.selectAllRulesBtnEl.addEventListener("click", () => {
+      void this.applyRuleEnabled(this.settingsRules, true, "");
+    });
+    this.selectNoneRulesBtnEl.addEventListener("click", () => {
+      void this.applyRuleEnabled(this.settingsRules, false, "");
     });
     this.resetRulesBtnEl.addEventListener("click", () => {
       void this.resetRuleOverride(null);
@@ -965,6 +992,9 @@ class HudController {
 
     this.closeDrawerBtnEl.addEventListener("click", () => {
       this.drawerEl.hidden = true;
+    });
+    this.closeSettingsBtnEl.addEventListener("click", () => {
+      this.settingsDrawerEl.hidden = true;
     });
 
     this.mapRefreshTimerId = window.setInterval(() => {
@@ -1734,6 +1764,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       );
       this.mapUpdateHandler?.(execute && report.total_bytes_freed > 0);
       this.renderCleanReport(report);
+      this.settingsDrawerEl.hidden = true;
       this.drawerEl.hidden = false;
       this.confirmCleanPanelEl.hidden = true;
 
@@ -2183,160 +2214,319 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     try {
       const rules = await invoke<CleanerRuleView[]>("get_cleaner_rules");
+      this.settingsScanStats.clear();
       this.renderCleanerRules(rules);
     } catch (error) {
       const message = document.createElement("p");
       message.className = "diff-empty";
       message.textContent = `Cleaner rules unavailable: ${String(error)}`;
-      this.rulesListEl.replaceChildren(message);
+      this.groupsEl.replaceChildren(message);
     }
   }
 
   private renderCleanerRules(rules: CleanerRuleView[]): void {
-    const fragment = document.createDocumentFragment();
+    this.settingsRules = rules;
+    const grouped = new Map<string, CleanerRuleView[]>();
     for (const rule of rules) {
-      fragment.appendChild(this.createRuleCard(rule));
+      const bucket = grouped.get(rule.category);
+      if (bucket) {
+        bucket.push(rule);
+      } else {
+        grouped.set(rule.category, [rule]);
+      }
     }
-    this.rulesListEl.replaceChildren(fragment);
+    const categories = [...grouped.keys()].sort((left, right) => {
+      const leftIndex = CLEANER_CATEGORY_ORDER.indexOf(left);
+      const rightIndex = CLEANER_CATEGORY_ORDER.indexOf(right);
+      const leftRank = leftIndex < 0 ? CLEANER_CATEGORY_ORDER.length : leftIndex;
+      const rightRank = rightIndex < 0 ? CLEANER_CATEGORY_ORDER.length : rightIndex;
+      return leftRank - rightRank || left.localeCompare(right);
+    });
+    const fragment = document.createDocumentFragment();
+    for (const category of categories) {
+      fragment.appendChild(this.createCleanerGroup(category, grouped.get(category) ?? []));
+    }
+    this.groupsEl.replaceChildren(fragment);
+    this.updateCleanerSummary();
   }
 
-  private createRuleCard(rule: CleanerRuleView): HTMLElement {
-    const card = document.createElement("section");
-    card.className = "rule-card";
-    card.dataset.ruleId = rule.ruleId;
-
-    const head = document.createElement("div");
-    head.className = "rule-head";
-    const enableLabel = document.createElement("label");
-    enableLabel.className = "rule-enable";
-    const enableInput = document.createElement("input");
-    enableInput.type = "checkbox";
-    enableInput.checked = rule.enabled;
-    enableInput.dataset.role = "enabled";
-    const name = document.createElement("span");
-    name.className = "rule-name";
-    name.textContent = rule.name;
-    enableLabel.append(enableInput, name);
-
-    const meta = document.createElement("span");
-    meta.className = "rule-meta";
-    meta.title = rule.description;
-    meta.textContent =
-      `${rule.category} · ${rule.targets.length} target${rule.targets.length === 1 ? "" : "s"}` +
-      (rule.overridden ? " · overridden" : "");
-    head.append(enableLabel, meta);
-
-    const grid = document.createElement("div");
-    grid.className = "rule-grid";
-    grid.append(
-      this.createRuleTextarea("Include paths (one per line)", "include", rule.include.join("\n")),
-      this.createRuleTextarea("Exclude paths (one per line)", "exclude", rule.exclude.join("\n")),
-      this.createRuleNumber("Min size (MB)", "minSize", rule.minSizeBytes),
-      this.createRuleNumber("Max size (MB)", "maxSize", rule.maxSizeBytes),
-      this.createRuleNumber("Min age (days)", "minAge", rule.minAgeDays)
+  private createCleanerGroup(category: string, rules: CleanerRuleView[]): HTMLElement {
+    const ungrouped = rules.filter((rule) => !rule.group);
+    const section = this.createCleanerBranch(
+      category,
+      ungrouped,
+      rules,
+      `category:${category}`,
+      false
     );
 
-    const actions = document.createElement("div");
-    actions.className = "rule-actions";
-    const save = document.createElement("button");
-    save.type = "button";
-    save.className = "hud-btn";
-    save.textContent = "Save Scope";
-    save.addEventListener("click", () => {
-      void this.saveRuleOverride(rule, card);
+    const groups = new Map<string, CleanerRuleView[]>();
+    for (const rule of rules) {
+      if (!rule.group) {
+        continue;
+      }
+      const bucket = groups.get(rule.group);
+      if (bucket) {
+        bucket.push(rule);
+      } else {
+        groups.set(rule.group, [rule]);
+      }
+    }
+    if (groups.size === 0) {
+      return section;
+    }
+
+    const body = section.querySelector<HTMLElement>(".clean-group-body");
+    if (!body) {
+      return section;
+    }
+    for (const [group, groupRules] of groups) {
+      body.appendChild(
+        this.createCleanerBranch(group, groupRules, groupRules, `category:${category}:group:${group}`, true)
+      );
+    }
+    return section;
+  }
+
+  private createCleanerBranch(
+    title: string,
+    childRules: CleanerRuleView[],
+    scopeRules: CleanerRuleView[],
+    collapseKey: string,
+    nested: boolean
+  ): HTMLElement {
+    const section = document.createElement("section");
+    section.className = nested ? "clean-group clean-group--sub" : "clean-group";
+    const collapsed = this.collapsedCleanerGroups.has(collapseKey);
+    section.dataset.collapsed = collapsed ? "true" : "false";
+
+    const head = document.createElement("div");
+    head.className = "clean-group-head";
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "clean-group-toggle";
+    toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    const chevron = document.createElement("span");
+    chevron.className = "clean-chevron";
+    chevron.setAttribute("aria-hidden", "true");
+    const name = document.createElement("span");
+    name.className = "clean-group-name";
+    name.textContent = title;
+    toggle.append(chevron, name);
+    toggle.addEventListener("click", () => {
+      const nextCollapsed = section.dataset.collapsed !== "true";
+      section.dataset.collapsed = nextCollapsed ? "true" : "false";
+      toggle.setAttribute("aria-expanded", nextCollapsed ? "false" : "true");
+      if (nextCollapsed) {
+        this.collapsedCleanerGroups.add(collapseKey);
+      } else {
+        this.collapsedCleanerGroups.delete(collapseKey);
+      }
     });
-    const reset = document.createElement("button");
-    reset.type = "button";
-    reset.className = "hud-btn";
-    reset.textContent = "Reset";
-    reset.addEventListener("click", () => {
-      void this.resetRuleOverride(rule.ruleId);
+
+    const enable = document.createElement("input");
+    enable.type = "checkbox";
+    enable.className = "clean-check";
+    enable.checked = scopeRules.every((rule) => rule.enabled);
+    enable.indeterminate = !enable.checked && scopeRules.some((rule) => rule.enabled);
+    enable.setAttribute("aria-label", `Enable every item in ${title}`);
+    enable.addEventListener("change", () => {
+      void this.applyRuleEnabled(scopeRules, enable.checked, title);
     });
-    const state = document.createElement("span");
-    state.className = "rule-state";
-    actions.append(save, reset, state);
 
-    card.append(head, grid, actions);
-    return card;
-  }
+    const stat = document.createElement("span");
+    stat.className = "clean-group-stat";
+    stat.textContent = this.cleanerGroupStat(scopeRules);
 
-  private createRuleTextarea(labelText: string, role: string, value: string): HTMLElement {
-    const label = document.createElement("label");
-    label.className = "rule-field";
-    const caption = document.createElement("span");
-    caption.textContent = labelText;
-    const textarea = document.createElement("textarea");
-    textarea.rows = 2;
-    textarea.className = "rule-textarea";
-    textarea.dataset.role = role;
-    textarea.spellcheck = false;
-    textarea.value = value;
-    label.append(caption, textarea);
-    return label;
-  }
+    head.append(toggle, enable, stat);
 
-  private createRuleNumber(labelText: string, role: string, value: number | null): HTMLElement {
-    const label = document.createElement("label");
-    label.className = "rule-field";
-    const caption = document.createElement("span");
-    caption.textContent = labelText;
-    const input = document.createElement("input");
-    input.type = "number";
-    input.min = "0";
-    input.step = "1";
-    input.className = "rule-input";
-    input.dataset.role = role;
-    if (value !== null) {
-      input.value = role === "minAge" ? String(value) : String(Math.round((value / MEBIBYTE) * 100) / 100);
+    const body = document.createElement("div");
+    body.className = "clean-group-body";
+    for (const rule of childRules) {
+      body.appendChild(this.createCleanerItem(rule));
     }
-    label.append(caption, input);
-    return label;
+
+    section.append(head, body);
+    return section;
   }
 
-  private ruleNumberValue(card: HTMLElement, role: string, perMebibyte: boolean): number | null {
-    const input = card.querySelector<HTMLInputElement>(`[data-role="${role}"]`);
-    if (!input) {
-      return null;
+  private createCleanerItem(rule: CleanerRuleView): HTMLElement {
+    const row = document.createElement("label");
+    row.className = "clean-item";
+    row.title = rule.description;
+    if (!rule.enabled) {
+      row.classList.add("is-off");
     }
-    const raw = Number(input.value);
-    if (!Number.isFinite(raw) || raw <= 0) {
-      return null;
-    }
-    return perMebibyte ? Math.round(raw * MEBIBYTE) : Math.round(raw);
+
+    const enable = document.createElement("input");
+    enable.type = "checkbox";
+    enable.className = "clean-check";
+    enable.checked = rule.enabled;
+    enable.addEventListener("change", () => {
+      void this.setRuleEnabled(rule, enable.checked);
+    });
+
+    const name = document.createElement("span");
+    name.className = "clean-item-name";
+    name.textContent = rule.name;
+
+    const stat = document.createElement("span");
+    stat.className = "clean-item-stat";
+    stat.textContent = this.cleanerItemStat(rule);
+
+    row.append(enable, name, stat);
+    return row;
   }
 
-  private async saveRuleOverride(rule: CleanerRuleView, card: HTMLElement): Promise<void> {
+  private cleanerItemStat(rule: CleanerRuleView): string {
+    const summary = this.settingsScanStats.get(rule.ruleId);
+    if (!summary) {
+      return "";
+    }
+    if (summary.matched_files === 0) {
+      return "Clean";
+    }
+    return `${summary.matched_files.toLocaleString("en-US")} files · ${formatBytesHuman(summary.bytes_targeted)}`;
+  }
+
+  private cleanerGroupStat(rules: CleanerRuleView[]): string {
+    const itemLabel = `${rules.length} item${rules.length === 1 ? "" : "s"}`;
+    let files = 0;
+    let bytes = 0;
+    let scanned = false;
+    for (const rule of rules) {
+      const summary = this.settingsScanStats.get(rule.ruleId);
+      if (!summary) {
+        continue;
+      }
+      scanned = true;
+      files += summary.matched_files;
+      bytes += summary.bytes_targeted;
+    }
+    if (!scanned) {
+      return itemLabel;
+    }
+    if (files === 0) {
+      return `${itemLabel} · Clean`;
+    }
+    return `${formatBytesHuman(bytes)} · ${files.toLocaleString("en-US")} files`;
+  }
+
+  private updateCleanerSummary(): void {
+    const total = this.settingsRules.length;
+    const enabled = this.settingsRules.filter((rule) => rule.enabled).length;
+    let text = `${enabled} of ${total} items selected · changes are saved instantly.`;
+    if (this.settingsScanStats.size > 0) {
+      let files = 0;
+      let bytes = 0;
+      for (const rule of this.settingsRules) {
+        const summary = this.settingsScanStats.get(rule.ruleId);
+        if (!summary) {
+          continue;
+        }
+        files += summary.matched_files;
+        bytes += summary.bytes_targeted;
+      }
+      text = `${enabled} of ${total} items selected · ${files.toLocaleString("en-US")} files · ${formatBytesHuman(bytes)} reclaimable.`;
+    }
+    this.settingsSummaryLineEl.textContent = text;
+  }
+
+  private async setRuleEnabled(rule: CleanerRuleView, enabled: boolean): Promise<void> {
     if (!("__TAURI_INTERNALS__" in window)) {
       return;
     }
-    const splitLines = (raw: string): string[] =>
-      raw
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-    const enabledInput = card.querySelector<HTMLInputElement>('[data-role="enabled"]');
-    const entry: RuleOverride = {
-      ruleId: rule.ruleId,
-      enabled: enabledInput ? enabledInput.checked : rule.enabled,
-      include: splitLines(card.querySelector<HTMLTextAreaElement>('[data-role="include"]')?.value ?? ""),
-      exclude: splitLines(card.querySelector<HTMLTextAreaElement>('[data-role="exclude"]')?.value ?? ""),
-      minSizeBytes: this.ruleNumberValue(card, "minSize", true),
-      maxSizeBytes: this.ruleNumberValue(card, "maxSize", true),
-      minAgeDays: this.ruleNumberValue(card, "minAge", false),
-    };
-    const state = card.querySelector<HTMLElement>(".rule-state");
     try {
-      await invoke<RuleOverride>("save_cleaner_rule_override", { entry });
-      if (state) {
-        state.textContent = "Saved";
-      }
-      this.setStatus(`Scope saved for ${rule.name}.`, true);
-      await this.refreshCleanerRules();
+      await this.saveRuleEnabled(rule.ruleId, enabled);
+      rule.enabled = enabled;
+      rule.overridden = true;
+      this.renderCleanerRules(this.settingsRules);
+      this.setStatus(`${rule.name} ${enabled ? "enabled" : "ignored"}.`, true);
     } catch (error) {
-      if (state) {
-        state.textContent = `Rejected: ${String(error)}`;
+      this.setStatus(`Could not update ${rule.name}: ${String(error)}`, false);
+      this.renderCleanerRules(this.settingsRules);
+    }
+  }
+
+  private async applyRuleEnabled(
+    rules: CleanerRuleView[],
+    enabled: boolean,
+    label: string
+  ): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    const pending = rules.filter((rule) => rule.enabled !== enabled);
+    if (pending.length === 0) {
+      return;
+    }
+    try {
+      // Sequential writes: every override shares one SQLite file, so parallel saves can collide.
+      for (const rule of pending) {
+        await this.saveRuleEnabled(rule.ruleId, enabled);
+        rule.enabled = enabled;
+        rule.overridden = true;
       }
-      this.setStatus(`Could not save the scope for ${rule.name}.`, false);
+      this.renderCleanerRules(this.settingsRules);
+      const suffix = label ? ` in ${label}` : "";
+      this.setStatus(
+        `${enabled ? "Enabled" : "Ignored"} ${pending.length} item${pending.length === 1 ? "" : "s"}${suffix}.`,
+        true
+      );
+    } catch (error) {
+      this.setStatus(`Could not update the cleaner selection: ${String(error)}`, false);
+      this.renderCleanerRules(this.settingsRules);
+    }
+  }
+
+  private async saveRuleEnabled(ruleId: string, enabled: boolean): Promise<void> {
+    const entry: RuleOverride = {
+      ruleId,
+      enabled,
+      include: [],
+      exclude: [],
+      minSizeBytes: null,
+      maxSizeBytes: null,
+      minAgeDays: null,
+    };
+    await invoke<RuleOverride>("save_cleaner_rule_override", { entry });
+  }
+
+  private async scanSettingsRules(): Promise<void> {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    if (this.busy) {
+      this.setStatus("Wait for the current task to finish before scanning.", false);
+      return;
+    }
+    const selected = this.settingsRules.filter((rule) => rule.enabled).map((rule) => rule.ruleId);
+    if (selected.length === 0) {
+      this.setStatus("Select at least one item to scan.", false);
+      return;
+    }
+    this.setBusyState(true);
+    this.setStatus("Scanning the selected cleaner locations (Dry-Run)...", true);
+    try {
+      const report = await invoke<CleanReport>("preview_or_clean", {
+        options: {
+          execute: false,
+          rule_ids: selected,
+          schedule_locked_on_reboot: false,
+        },
+      });
+      this.settingsScanStats = new Map(report.rules.map((rule) => [rule.rule_id, rule]));
+      this.renderCleanerRules(this.settingsRules);
+      this.setStatus(
+        `Scan: ${report.total_matched_files.toLocaleString("en-US")} files · ` +
+          `${formatBytesHuman(report.total_bytes_targeted)} reclaimable.`,
+        true
+      );
+    } catch (error) {
+      this.setStatus(`Cleaner scan failed: ${String(error)}`, false);
+    } finally {
+      this.setBusyState(false);
     }
   }
 
@@ -2623,50 +2813,6 @@ function bootstrap(): void {
     const titlebarObserver = new ResizeObserver(syncTitlebarHeight);
     titlebarObserver.observe(titlebar);
     syncTitlebarHeight();
-  }
-  const sideRail = document.querySelector<HTMLElement>(".side-rail");
-  if (sideRail) {
-    let hideRailTimer = 0;
-    let pointerInRevealZone = false;
-    const revealRail = (): void => {
-      window.clearTimeout(hideRailTimer);
-      sideRail.classList.remove("is-auto-hidden");
-    };
-    const scheduleRailHide = (): void => {
-      window.clearTimeout(hideRailTimer);
-      if (pointerInRevealZone || sideRail.matches(":hover")) {
-        return;
-      }
-      hideRailTimer = window.setTimeout(() => {
-        if (!pointerInRevealZone && !sideRail.matches(":hover")) {
-          sideRail.classList.add("is-auto-hidden");
-        }
-      }, 1000);
-    };
-    const isInRevealZone = (clientX: number, clientY: number): boolean => {
-      const rect = sideRail.getBoundingClientRect();
-      return clientX >= rect.left
-        && clientX <= rect.right
-        && clientY >= rect.top
-        && clientY <= rect.bottom;
-    };
-    sideRail.addEventListener("pointerenter", revealRail);
-    sideRail.addEventListener("pointerleave", scheduleRailHide);
-    window.addEventListener("pointermove", (event) => {
-      const inside = isInRevealZone(event.clientX, event.clientY);
-      if (inside) {
-        pointerInRevealZone = true;
-        revealRail();
-      } else if (pointerInRevealZone) {
-        pointerInRevealZone = false;
-        scheduleRailHide();
-      }
-    });
-    window.addEventListener("pointerleave", () => {
-      pointerInRevealZone = false;
-      scheduleRailHide();
-    });
-    scheduleRailHide();
   }
   let telemetryPollBusy = false;
   let healthPollTick = 0;

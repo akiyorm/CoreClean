@@ -23,7 +23,7 @@
           <div class="titlebar-brand" data-tauri-drag-region>
             <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
             <span class="brand-title" data-tauri-drag-region>CoreClean</span>
-            <span class="version-badge" data-tauri-drag-region>core1.0_.v7.26dc4-0615</span>
+            <span class="version-badge" data-tauri-drag-region>core1.0_.v8.26dc4-1537</span>
           </div>
 
           <div class="titlebar-scan-controls">
@@ -84,7 +84,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 8.2 4.6v9.2L12 21.2l-8.2-4.6V7.4L12 2.8Z"/><path d="m3.8 7.4 8.2 4.7 8.2-4.7M12 12.1v9.1"/></svg>
             </button>
             <span id="orbit-hint" class="orbit-hint" role="status" aria-live="polite" aria-hidden="true" hidden>Orbit / Tilt View</span>
-            <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open settings and audit history" aria-label="Settings and audit history">
+            <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open cleaner settings" aria-label="Cleaner settings">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.5 1.2-1.5 2.6-1.8-.7a8.5 8.5 0 0 1-1.6.9l-.3 1.9h-3l-.3-1.9a8.5 8.5 0 0 1-1.6-.9l-1.8.7-1.5-2.6 1.5-1.2a8.5 8.5 0 0 1 0-1.9l-1.5-1.2 1.5-2.6 1.8.7a8.5 8.5 0 0 1 1.6-.9l.3-1.9h3l.3 1.9a8.5 8.5 0 0 1 1.6.9l1.8-.7 1.5 2.6-1.5 1.2a8.5 8.5 0 0 1 0 1.8Z"/></svg>
             </button>
             <div class="window-controls" role="group" aria-label="Window controls">
@@ -249,20 +249,6 @@
           </div>
         </div>
 
-        <details id="cleaner-rules-panel" class="audit-panel">
-          <summary>Cleaner Rules &amp; Scope</summary>
-          <div class="audit-header">
-            <span class="audit-note">
-              Per-rule include/exclude paths and size or age limits. The compile-time safelist always wins.
-            </span>
-            <div class="diff-actions">
-              <button id="btn-refresh-rules" type="button" class="hud-btn">Reload Rules</button>
-              <button id="btn-reset-rules" type="button" class="hud-btn">Reset All Overrides</button>
-            </div>
-          </div>
-          <div id="cleaner-rules-list" class="rules-list"></div>
-        </details>
-
         <details id="duplicate-panel" class="audit-panel">
           <summary>Duplicate Files</summary>
           <div class="audit-header">
@@ -323,6 +309,53 @@
             </button>
           </div>
         </div>
+      </aside>
+
+      <aside id="settings-drawer" class="clean-drawer settings-drawer" hidden aria-label="Cleaner Settings">
+        <div class="drawer-header">
+          <div class="drawer-title-group">
+            <span class="drawer-badge drawer-badge-settings">SETTINGS</span>
+            <h2 class="drawer-title">Cleaner Settings</h2>
+          </div>
+          <button
+            id="btn-settings-close"
+            type="button"
+            class="hud-btn"
+            aria-label="Close Cleaner Settings"
+          >
+            Close
+          </button>
+        </div>
+
+        <div class="settings-summary">
+          <span class="settings-summary-title">Files in Computer</span>
+          <span id="settings-summary-line" class="settings-summary-line">
+            Choose the locations the cleaner may scan and remove.
+          </span>
+        </div>
+
+        <div class="settings-toolbar">
+          <button id="btn-scan-rules" type="button" class="hud-btn hud-btn-primary">
+            Scan Selected
+          </button>
+          <div class="diff-actions">
+            <button id="btn-select-all-rules" type="button" class="hud-btn">Select All</button>
+            <button id="btn-select-none-rules" type="button" class="hud-btn">Select None</button>
+            <button id="btn-reset-rules" type="button" class="hud-btn">Reset Defaults</button>
+          </div>
+        </div>
+
+        <div
+          id="cleaner-groups"
+          class="clean-groups"
+          role="group"
+          aria-label="Cleaner categories and items"
+        ></div>
+
+        <p class="settings-footnote">
+          Changes are saved instantly. Every cleanup still runs through the Dry-Run preview and the
+          compile-time safelist.
+        </p>
       </aside>
 
       <div id="node-context-menu" class="node-context-menu" role="menu" aria-label="CoreClean Context Menu" hidden>

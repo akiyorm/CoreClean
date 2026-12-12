@@ -57,6 +57,42 @@ float trace(vec2 uv, vec2 start, vec2 finish, float width) {
   return 1.0 - smoothstep(width, width * 2.0, length(uv - (start + segment * t)));
 }
 
+float boxDistance(vec2 p, vec2 lower, vec2 upper) {
+  vec2 center = (lower + upper) * 0.5;
+  vec2 halfSize = (upper - lower) * 0.5;
+  vec2 d = abs(p - center) - halfSize;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+float roundedBoxDistance(vec2 p, vec2 lower, vec2 upper, float radius) {
+  vec2 center = (lower + upper) * 0.5;
+  vec2 halfSize = (upper - lower) * 0.5 - vec2(radius);
+  vec2 d = abs(p - center) - halfSize;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
+}
+
+float boxFill(float distanceToBox) {
+  return 1.0 - smoothstep(-0.0015, 0.0015, distanceToBox);
+}
+
+float boxStroke(float distanceToBox, float thickness) {
+  return 1.0 - smoothstep(thickness, thickness * 2.0, abs(distanceToBox));
+}
+
+float strokeMask(float signedDistance, float halfWidthPx) {
+  float aa = max(fwidth(signedDistance), 0.7);
+  return 1.0 - smoothstep(halfWidthPx - aa, halfWidthPx + aa, abs(signedDistance));
+}
+
+float fillMask(float signedDistance) {
+  float aa = max(fwidth(signedDistance), 0.7);
+  return 1.0 - smoothstep(-aa, aa, signedDistance);
+}
+
+float ellipseDistance(vec2 q, vec2 radii) {
+  return (length(q / radii) - 1.0) * min(radii.x, radii.y);
+}
+
 void main() {
   vec2 px = v_uv * u_resolution;
   vec2 centerOffset = (px - 0.5 * u_resolution) / max(u_resolution.y, 1.0);
@@ -74,100 +110,194 @@ void main() {
   );
   vec2 worldPos = u_camera_center + vec2(worldOffset.x, -worldOffset.y);
   vec3 color = mix(
-    vec3(0.031, 0.024, 0.090),
-    vec3(0.055, 0.043, 0.128),
+    vec3(0.031, 0.043, 0.078),
+    vec3(0.043, 0.055, 0.098),
     exp(-2.4 * dot(centerOffset, centerOffset))
   );
   float minorGrid = gridLine(px, 48.0, 1.0);
   float majorGrid = gridLine(px, 192.0, 1.15);
-  color += vec3(0.055, 0.048, 0.105) * minorGrid * 0.10;
-  color += vec3(0.085, 0.074, 0.150) * majorGrid * 0.12;
-  vec2 boardEdge = abs(worldPos - vec2(0.5)) - vec2(1.34, 0.49);
-  float boardDistance = length(max(boardEdge, 0.0)) + min(max(boardEdge.x, boardEdge.y), 0.0) - 0.035;
-  float boardInside = 1.0 - step(0.0, boardDistance);
-  float boardOutline = 1.0 - smoothstep(0.0015, 0.004, abs(boardDistance));
-  vec3 boardAccent = mix(vec3(0.16, 0.54, 0.48), vec3(0.34, 0.48, 0.67), step(1.5, u_storage_style));
-  color = mix(color, vec3(0.025, 0.045, 0.075), boardInside * u_storage_board * 0.42);
-  color += boardAccent * boardOutline * u_storage_board * 0.34;
-  float boardRoute = trace(worldPos, vec2(-0.78, 0.025), vec2(1.78, 0.025), 0.0018)
-    + trace(worldPos, vec2(-0.78, 0.975), vec2(1.78, 0.975), 0.0018)
-    + trace(worldPos, vec2(-0.78, 0.22), vec2(0.02, 0.22), 0.0012)
-    + trace(worldPos, vec2(0.98, 0.78), vec2(1.78, 0.78), 0.0012);
-  color += boardAccent * boardRoute * u_storage_board * 0.24;
-  float sideModuleEdge = 1.0 - smoothstep(0.0015, 0.004, abs(abs(worldPos.x - 0.5) - 0.91));
-  float sideModuleSpan = step(0.28, worldPos.y) * (1.0 - step(0.72, worldPos.y));
-  color += boardAccent * sideModuleEdge * sideModuleSpan * u_storage_board * 0.27;
-  float connectorPads = 0.0;
-  for (int pad = 0; pad < 8; pad++) {
-    float padY = 0.27 + float(pad) * 0.065;
-    connectorPads += trace(worldPos, vec2(1.72, padY), vec2(1.79, padY), 0.006);
+  color += vec3(0.055, 0.070, 0.115) * minorGrid * 0.12;
+  color += vec3(0.085, 0.105, 0.165) * majorGrid * 0.14;
+  if (u_storage_board > 0.001) {
+    float isUsb = step(1.5, u_storage_style);
+    vec3 steelOuter = vec3(0.482, 0.576, 0.722);
+    vec3 steelInner = vec3(0.306, 0.396, 0.541);
+    vec3 pcbFill = vec3(0.041, 0.059, 0.098);
+    vec3 padFill = vec3(0.055, 0.078, 0.118);
+    vec3 goldRim = vec3(0.918, 0.702, 0.031);
+    vec3 goldTint = vec3(0.851, 0.608, 0.149);
+    vec3 slateChip = vec3(0.118, 0.227, 0.373);
+    vec3 boardColor = color;
+
+    if (isUsb < 0.5) {
+      // M.2 NVMe 2280 blueprint, 1000 x 320 design space.
+      vec2 p = worldPos * 180.0 + vec2(488.0, 70.0);
+      float body = boxDistance(p, vec2(0.0, 0.0), vec2(930.0, 320.0));
+      body = max(body, -(length(p - vec2(0.0, 160.0)) - 38.0));
+      float tabTop = boxDistance(p, vec2(930.0, 22.0), vec2(1000.0, 72.0));
+      float tabMid = boxDistance(p, vec2(930.0, 92.0), vec2(1000.0, 236.0));
+      float tabLow = boxDistance(p, vec2(930.0, 256.0), vec2(1000.0, 304.0));
+      float ssd = min(min(body, tabTop), min(tabMid, tabLow));
+      boardColor = mix(boardColor, pcbFill, fillMask(ssd) * 0.94);
+      boardColor += steelOuter * strokeMask(ssd, 0.85);
+      boardColor += steelInner * strokeMask(ssd + 7.0, 0.55) * 0.92;
+
+      float goldFill = 0.0;
+      float goldEdge = 0.0;
+      for (int pad = 0; pad < 5; pad++) {
+        float padY = 24.5 + float(pad) * 10.0;
+        float padDistance = boxDistance(p, vec2(933.0, padY), vec2(998.0, padY + 6.5));
+        goldFill += fillMask(padDistance);
+        goldEdge += strokeMask(padDistance, 0.55);
+      }
+      for (int pad = 0; pad < 11; pad++) {
+        float padY = 100.0 + float(pad) * 12.0;
+        float padDistance = boxDistance(p, vec2(933.0, padY), vec2(998.0, padY + 7.0));
+        goldFill += fillMask(padDistance);
+        goldEdge += strokeMask(padDistance, 0.55);
+      }
+      for (int pad = 0; pad < 3; pad++) {
+        float padY = 263.0 + float(pad) * 13.0;
+        float padDistance = boxDistance(p, vec2(933.0, padY), vec2(998.0, padY + 7.0));
+        goldFill += fillMask(padDistance);
+        goldEdge += strokeMask(padDistance, 0.55);
+      }
+      boardColor = mix(boardColor, goldTint, clamp(goldFill, 0.0, 1.0) * 0.55);
+      boardColor += goldRim * clamp(goldEdge, 0.0, 1.0) * 0.78;
+
+      float mountA = boxDistance(p, vec2(28.0, 46.0), vec2(66.0, 86.0));
+      float mountB = boxDistance(p, vec2(28.0, 234.0), vec2(66.0, 274.0));
+      float mounts = min(mountA, mountB);
+      boardColor = mix(boardColor, padFill, fillMask(mounts) * 0.85);
+      boardColor += steelInner * strokeMask(mounts, 0.6) * 0.85;
+      boardColor += steelInner * strokeMask(mounts + 4.0, 0.45) * 0.55;
+
+      float nandLeft = boxDistance(p, vec2(114.0, 64.0), vec2(368.0, 256.0));
+      boardColor = mix(boardColor, slateChip, fillMask(nandLeft) * 0.5);
+      boardColor += steelOuter * strokeMask(nandLeft, 0.8);
+      boardColor += steelInner * strokeMask(nandLeft + 6.0, 0.55) * 0.9;
+
+      float nandCenter = boxDistance(p, vec2(456.0, 64.0), vec2(700.0, 256.0));
+      boardColor = mix(boardColor, slateChip, fillMask(nandCenter) * 0.42);
+      boardColor += steelOuter * strokeMask(nandCenter, 0.8);
+      boardColor += steelInner * strokeMask(nandCenter + 6.0, 0.55) * 0.9;
+
+      float pinFill = 0.0;
+      float pinEdge = 0.0;
+      for (int pin = 0; pin < 12; pin++) {
+        float pinY = 92.0 + float(pin) * 11.5;
+        float pinLeft = boxDistance(p, vec2(88.0, pinY), vec2(106.0, pinY + 5.5));
+        float pinRight = boxDistance(p, vec2(376.0, pinY), vec2(394.0, pinY + 5.5));
+        float pinCenter = boxDistance(p, vec2(428.0, pinY), vec2(446.0, pinY + 5.5));
+        pinFill += fillMask(pinLeft) + fillMask(pinRight) + fillMask(pinCenter);
+        pinEdge += strokeMask(pinLeft, 0.4) + strokeMask(pinRight, 0.4)
+          + strokeMask(pinCenter, 0.4);
+      }
+      boardColor = mix(boardColor, vec3(0.145, 0.196, 0.275), clamp(pinFill, 0.0, 1.0) * 0.85);
+      boardColor += steelInner * clamp(pinEdge, 0.0, 1.0) * 0.55;
+
+      float controller = boxDistance(p, vec2(740.0, 64.0), vec2(796.0, 122.0));
+      float auxChip = boxDistance(p, vec2(810.0, 90.0), vec2(842.0, 122.0));
+      boardColor = mix(boardColor, padFill, fillMask(min(controller, auxChip)) * 0.85);
+      boardColor += steelOuter * strokeMask(controller, 0.65) * 0.9;
+      boardColor += steelOuter * strokeMask(auxChip, 0.65) * 0.9;
+      boardColor += steelInner * strokeMask(controller + 5.0, 0.45) * 0.6;
+      boardColor += steelInner * strokeMask(auxChip + 4.0, 0.45) * 0.6;
+
+      float dram = boxDistance(p, vec2(732.0, 152.0), vec2(884.0, 256.0));
+      boardColor = mix(boardColor, slateChip, fillMask(dram) * 0.42);
+      boardColor += steelOuter * strokeMask(dram, 0.8);
+      boardColor += steelInner * strokeMask(dram + 6.0, 0.55) * 0.9;
+    } else {
+      // USB Type-A flash drive blueprint, 1000 x 340 design space.
+      vec2 p = worldPos * 248.0 + vec2(471.0, 46.0);
+      vec2 ringCenter = vec2(918.0, 170.0);
+      float plug = boxDistance(p, vec2(0.0, 65.0), vec2(265.0, 275.0));
+      float housing = boxDistance(p, vec2(248.0, 16.0), vec2(918.0, 324.0));
+      float ringOuter = ellipseDistance(p - ringCenter, vec2(82.0, 154.0));
+      float ring = max(ringOuter, 918.0 - p.x);
+      ring = max(ring, -ellipseDistance(p - ringCenter, vec2(56.0, 128.0)));
+      float usb = min(min(plug, housing), ring);
+      boardColor = mix(boardColor, pcbFill, fillMask(usb) * 0.94);
+      boardColor = mix(boardColor, vec3(0.075, 0.092, 0.122), fillMask(plug) * 0.8);
+      boardColor += steelOuter * strokeMask(usb, 0.85);
+      boardColor += steelInner * strokeMask(usb + 7.0, 0.55) * 0.9;
+      boardColor += steelInner * strokeMask(plug + 4.0, 0.55) * 0.85;
+
+      float holeA = boxDistance(p, vec2(102.0, 94.0), vec2(138.0, 134.0));
+      float holeB = boxDistance(p, vec2(102.0, 206.0), vec2(138.0, 246.0));
+      float holeC = boxDistance(p, vec2(165.0, 102.0), vec2(179.0, 126.0));
+      float holeD = boxDistance(p, vec2(165.0, 214.0), vec2(179.0, 238.0));
+      float holes = min(min(holeA, holeB), min(holeC, holeD));
+      boardColor = mix(boardColor, vec3(0.010, 0.017, 0.029), fillMask(holes) * 0.95);
+      boardColor += steelInner * strokeMask(holes, 0.55) * 0.9;
+      boardColor += steelInner * strokeMask(holes + 4.0, 0.45) * 0.7;
+
+      float collar = boxDistance(p, vec2(248.0, 16.0), vec2(274.0, 324.0));
+      boardColor += steelInner * strokeMask(collar, 0.5) * 0.85;
+      float divider = boxDistance(p, vec2(912.0, 42.0), vec2(924.0, 298.0));
+      boardColor += steelInner * strokeMask(divider, 0.5) * 0.8;
+      float rails = min(
+        boxDistance(p, vec2(248.0, 16.0), vec2(918.0, 42.0)),
+        boxDistance(p, vec2(248.0, 298.0), vec2(918.0, 324.0))
+      );
+      boardColor += steelInner * strokeMask(rails, 0.5) * 0.8;
+      float cavity = boxDistance(p, vec2(278.0, 46.0), vec2(912.0, 294.0));
+      boardColor += steelInner * strokeMask(cavity, 0.5) * 0.55;
+    }
+
+    color = mix(color, boardColor, u_storage_board);
   }
-  color += vec3(0.62, 0.42, 0.16) * connectorPads * step(0.5, u_storage_style)
-    * (1.0 - step(2.5, u_storage_style)) * u_storage_board * 0.22;
-  float signalPhase = fract(u_time * 0.085);
-  float signalX = mix(-0.76, 1.76, signalPhase);
-  float signalTrack = exp(-abs(worldPos.y - 0.025) * 100.0)
-    + exp(-abs(worldPos.y - 0.975) * 100.0);
-  float storageSignal = exp(-abs(worldPos.x - signalX) * 44.0) * signalTrack;
-  color += boardAccent * storageSignal * step(0.5, u_storage_style)
-    * (1.0 - step(2.5, u_storage_style)) * u_storage_board * 0.38;
-  float platterRadius = length(worldPos - vec2(0.5));
-  float platterRings = (1.0 - smoothstep(0.0015, 0.004, abs(platterRadius - 0.57)))
-    + (1.0 - smoothstep(0.0015, 0.004, abs(platterRadius - 0.68)));
-  float platterAngle = u_time * 0.22;
-  vec2 platterHeadTip = vec2(0.5) + vec2(cos(platterAngle), sin(platterAngle)) * 0.72;
-  float platterHead = trace(worldPos, vec2(0.5), platterHeadTip, 0.0018);
-  float headPulse = exp(-length(worldPos - platterHeadTip) * 48.0);
-  color += vec3(0.42, 0.48, 0.58) * (platterRings + platterHead) * step(2.5, u_storage_style)
-    * u_storage_board * 0.2;
-  color += vec3(0.58, 0.68, 0.82) * headPulse * step(2.5, u_storage_style) * u_storage_board * 0.22;
-  const vec2 PACKAGE_MIN = vec2(0.045, 0.105);
-  const vec2 PACKAGE_MAX = vec2(0.955, 0.895);
-  const vec2 CONTENT_MIN = vec2(0.08, 0.15);
-  const vec2 CONTENT_MAX = vec2(0.92, 0.85);
-  float insidePackage =
-    step(PACKAGE_MIN.x, worldPos.x) * step(worldPos.x, PACKAGE_MAX.x)
-    * step(PACKAGE_MIN.y, worldPos.y) * step(worldPos.y, PACKAGE_MAX.y);
-  float insideContent =
-    step(CONTENT_MIN.x, worldPos.x) * step(worldPos.x, CONTENT_MAX.x)
-    * step(CONTENT_MIN.y, worldPos.y) * step(worldPos.y, CONTENT_MAX.y);
-  float packageScale = u_resolution.y * u_zoom;
-  vec2 packageEdgePx = min(worldPos - PACKAGE_MIN, PACKAGE_MAX - worldPos) * packageScale;
-  vec2 contentEdgePx = min(worldPos - CONTENT_MIN, CONTENT_MAX - worldPos) * packageScale;
-  float packageRim = (1.0 - smoothstep(1.0, 2.5, min(packageEdgePx.x, packageEdgePx.y))) * insidePackage;
-  float contentRim = (1.0 - smoothstep(0.8, 2.0, min(contentEdgePx.x, contentEdgePx.y))) * insideContent;
-  float bezel = insidePackage * (1.0 - insideContent);
-  color = mix(color, vec3(0.035, 0.044, 0.067), insidePackage * 0.68);
-  color = mix(color, vec3(0.064, 0.078, 0.108), bezel * 0.92);
-  color += vec3(0.20, 0.34, 0.47) * packageRim * 0.62;
-  color += vec3(0.12, 0.19, 0.28) * contentRim * 0.62;
 
-  float traceWidth = 1.0 / max(packageScale, 1.0);
-  float traceMask =
-    trace(worldPos, vec2(0.075, 0.13), vec2(0.925, 0.13), traceWidth) +
-    trace(worldPos, vec2(0.075, 0.87), vec2(0.925, 0.87), traceWidth) +
-    trace(worldPos, vec2(0.065, 0.13), vec2(0.065, 0.87), traceWidth) +
-    trace(worldPos, vec2(0.935, 0.13), vec2(0.935, 0.87), traceWidth);
-  float diePixelSpan = min(PACKAGE_MAX.x - PACKAGE_MIN.x, PACKAGE_MAX.y - PACKAGE_MIN.y) * packageScale;
-  float traceLod = smoothstep(700.0, 1300.0, diePixelSpan);
-  float routePulse = 0.5;
-  color += vec3(0.10, 0.39, 0.50) * traceMask * (0.25 + 0.13 * routePulse) * traceLod;
-  float etchedMarkings =
-    trace(worldPos, vec2(0.34, 0.122), vec2(0.39, 0.122), traceWidth * 0.45) +
-    trace(worldPos, vec2(0.41, 0.122), vec2(0.42, 0.122), traceWidth * 0.35) +
-    trace(worldPos, vec2(0.44, 0.122), vec2(0.50, 0.122), traceWidth * 0.45) +
-    trace(worldPos, vec2(0.52, 0.122), vec2(0.53, 0.122), traceWidth * 0.35) +
-    trace(worldPos, vec2(0.55, 0.122), vec2(0.61, 0.122), traceWidth * 0.45);
-  color -= vec3(0.008, 0.018, 0.028) * etchedMarkings * 0.8;
+  if (u_storage_board <= 0.001) {
+    const vec2 PACKAGE_MIN = vec2(0.045, 0.105);
+    const vec2 PACKAGE_MAX = vec2(0.955, 0.895);
+    const vec2 CONTENT_MIN = vec2(0.08, 0.15);
+    const vec2 CONTENT_MAX = vec2(0.92, 0.85);
+    float insidePackage =
+      step(PACKAGE_MIN.x, worldPos.x) * step(worldPos.x, PACKAGE_MAX.x)
+      * step(PACKAGE_MIN.y, worldPos.y) * step(worldPos.y, PACKAGE_MAX.y);
+    float insideContent =
+      step(CONTENT_MIN.x, worldPos.x) * step(worldPos.x, CONTENT_MAX.x)
+      * step(CONTENT_MIN.y, worldPos.y) * step(worldPos.y, CONTENT_MAX.y);
+    float packageScale = u_resolution.y * u_zoom;
+    vec2 packageEdgePx = min(worldPos - PACKAGE_MIN, PACKAGE_MAX - worldPos) * packageScale;
+    vec2 contentEdgePx = min(worldPos - CONTENT_MIN, CONTENT_MAX - worldPos) * packageScale;
+    float packageRim = (1.0 - smoothstep(1.0, 2.5, min(packageEdgePx.x, packageEdgePx.y))) * insidePackage;
+    float contentRim = (1.0 - smoothstep(0.8, 2.0, min(contentEdgePx.x, contentEdgePx.y))) * insideContent;
+    float bezel = insidePackage * (1.0 - insideContent);
+    color = mix(color, vec3(0.035, 0.044, 0.067), insidePackage * 0.68);
+    color = mix(color, vec3(0.064, 0.078, 0.108), bezel * 0.92);
+    color += vec3(0.20, 0.34, 0.47) * packageRim * 0.62;
+    color += vec3(0.12, 0.19, 0.28) * contentRim * 0.62;
 
-  float busRoute =
-    trace(worldPos, vec2(0.08, 0.36), vec2(0.92, 0.36), traceWidth * 0.75) +
-    trace(worldPos, vec2(0.08, 0.64), vec2(0.92, 0.64), traceWidth * 0.75) +
-    trace(worldPos, vec2(0.28, 0.16), vec2(0.28, 0.84), traceWidth * 0.7) +
-    trace(worldPos, vec2(0.72, 0.16), vec2(0.72, 0.84), traceWidth * 0.7);
-  float busPosition = fract(worldPos.x * 1.7 + worldPos.y * 0.9);
-  float busSignal = exp(-abs(busPosition - 0.5) * 46.0);
-  color += vec3(0.12, 0.55, 0.72) * busRoute * (0.12 + 0.48 * busSignal) * traceLod;
+    float traceWidth = 1.0 / max(packageScale, 1.0);
+    float traceMask =
+      trace(worldPos, vec2(0.075, 0.13), vec2(0.925, 0.13), traceWidth) +
+      trace(worldPos, vec2(0.075, 0.87), vec2(0.925, 0.87), traceWidth) +
+      trace(worldPos, vec2(0.065, 0.13), vec2(0.065, 0.87), traceWidth) +
+      trace(worldPos, vec2(0.935, 0.13), vec2(0.935, 0.87), traceWidth);
+    float diePixelSpan = min(PACKAGE_MAX.x - PACKAGE_MIN.x, PACKAGE_MAX.y - PACKAGE_MIN.y) * packageScale;
+    float traceLod = smoothstep(700.0, 1300.0, diePixelSpan);
+    float routePulse = 0.5;
+    color += vec3(0.10, 0.39, 0.50) * traceMask * (0.25 + 0.13 * routePulse) * traceLod;
+    float etchedMarkings =
+      trace(worldPos, vec2(0.34, 0.122), vec2(0.39, 0.122), traceWidth * 0.45) +
+      trace(worldPos, vec2(0.41, 0.122), vec2(0.42, 0.122), traceWidth * 0.35) +
+      trace(worldPos, vec2(0.44, 0.122), vec2(0.50, 0.122), traceWidth * 0.45) +
+      trace(worldPos, vec2(0.52, 0.122), vec2(0.53, 0.122), traceWidth * 0.35) +
+      trace(worldPos, vec2(0.55, 0.122), vec2(0.61, 0.122), traceWidth * 0.45);
+    color -= vec3(0.008, 0.018, 0.028) * etchedMarkings * 0.8;
+
+    float busRoute =
+      trace(worldPos, vec2(0.08, 0.36), vec2(0.92, 0.36), traceWidth * 0.75) +
+      trace(worldPos, vec2(0.08, 0.64), vec2(0.92, 0.64), traceWidth * 0.75) +
+      trace(worldPos, vec2(0.28, 0.16), vec2(0.28, 0.84), traceWidth * 0.7) +
+      trace(worldPos, vec2(0.72, 0.16), vec2(0.72, 0.84), traceWidth * 0.7);
+    float busPosition = fract(worldPos.x * 1.7 + worldPos.y * 0.9);
+    float busSignal = exp(-abs(busPosition - 0.5) * 46.0);
+    color += vec3(0.12, 0.55, 0.72) * busRoute * (0.12 + 0.48 * busSignal) * traceLod;
+  }
 
   color += vec3(0.110, 0.095, 0.190) * majorGrid * minorGrid * 0.095;
 
@@ -459,8 +589,45 @@ void main() {
 `;
 
 const INSTANCE_STRIDE_BYTES = 32;
-const DIE_PACKAGE_WIDTH = 0.91;
-const DIE_PACKAGE_HEIGHT = 0.79;
+// The backend lays the whole visible die out in one world unit, so the overview
+// frames that square directly and leaves a small margin around it.
+const TREEMAP_WORLD_WIDTH = 1;
+const TREEMAP_WORLD_HEIGHT = 1;
+const OVERVIEW_FIT_FRACTION = 0.86;
+// Hardware blueprint design space. One world unit maps to a fixed number of design
+// pixels, and world (0, 0) lands on the treemap origin inside the storage chip.
+const STORAGE_SSD_DESIGN_SCALE = 180;
+const STORAGE_SSD_DESIGN_ORIGIN_X = 488;
+const STORAGE_SSD_DESIGN_ORIGIN_Y = 70;
+const STORAGE_USB_DESIGN_SCALE = 248;
+const STORAGE_USB_DESIGN_ORIGIN_X = 471;
+const STORAGE_USB_DESIGN_ORIGIN_Y = 46;
+// The drive plate is drawn above the die, so the overview fit reserves a strip
+// for it instead of letting it collide with the floating HUD.
+const DRIVE_LABEL_RESERVE_CSS = 56;
+const DRIVE_LABEL_GAP_CSS = 12;
+const DRIVE_LABEL_LINE_CSS = 19;
+
+interface StorageBoardFrame {
+  centerX: number;
+  topY: number;
+  worldWidth: number;
+  worldHeight: number;
+}
+
+function storageBoardFrame(storageStyle: number): StorageBoardFrame {
+  const isUsb = storageStyle === 2;
+  const scale = isUsb ? STORAGE_USB_DESIGN_SCALE : STORAGE_SSD_DESIGN_SCALE;
+  const originX = isUsb ? STORAGE_USB_DESIGN_ORIGIN_X : STORAGE_SSD_DESIGN_ORIGIN_X;
+  const originY = isUsb ? STORAGE_USB_DESIGN_ORIGIN_Y : STORAGE_SSD_DESIGN_ORIGIN_Y;
+  const designHeight = isUsb ? 340 : 320;
+  return {
+    centerX: (500 - originX) / scale,
+    topY: -originY / scale,
+    worldWidth: 1000 / scale,
+    worldHeight: designHeight / scale,
+  };
+}
 const HIERARCHY_Z_STEP = 0.004;
 const MAX_HIERARCHY_BASE = 0.02;
 const MAX_EXTRUSION_HEIGHT = 0.17;
@@ -940,7 +1107,10 @@ export class SiliconGridRenderer {
       this.overlayDirty = true;
       return;
     }
-    this.storageStyle = info.drive_type === "SSD" ? 1 : info.drive_type === "USB Flash" ? 2 : info.drive_type === "HDD" ? 3 : 0;
+    const nextStorageStyle =
+      info.drive_type === "SSD" ? 1 : info.drive_type === "USB Flash" ? 2 : 0;
+    const storageStyleChanged = nextStorageStyle !== this.storageStyle;
+    this.storageStyle = nextStorageStyle;
     this.driveTitle = info.title || info.model_code || info.volume;
     const gibibyte = 1024 ** 3;
     const formatGigabytes = (bytes: number): string =>
@@ -950,6 +1120,9 @@ export class SiliconGridRenderer {
     const usedBytes = Math.max(0, info.total_bytes - info.free_bytes);
     this.driveDetails = `${formatGigabytes(usedBytes)} GB USED / ${formatGigabytes(info.free_bytes)} GB FREE · ${info.file_system}`;
     this.overlayDirty = true;
+    if (storageStyleChanged && this.focusPath === null) {
+      this.returnToOverview();
+    }
   }
 
   public drillInto(node: GpuNodeRect, path: string): void {
@@ -1129,7 +1302,7 @@ export class SiliconGridRenderer {
     const fit = this.calculateFitCamera(this.targetCameraPitch, this.getMaximumNodeDepth());
     this.overviewZoom = fit.zoom;
     this.rebuildFilteredInstances();
-    this.startCameraTransition(0.5, fit.cameraY, fit.zoom);
+    this.startCameraTransition(fit.cameraX, fit.cameraY, fit.zoom);
     this.onPathChange(this.volumeRootPath, 0);
     this.scheduleViewportRefresh();
   }
@@ -1138,12 +1311,13 @@ export class SiliconGridRenderer {
     pitch: number,
     maximumDepth: number,
     preferredZoom?: number
-  ): { zoom: number; cameraY: number } {
+  ): { zoom: number; cameraX: number; cameraY: number } {
     const width = Math.max(1, this.canvas.clientWidth);
     const height = Math.max(1, this.canvas.clientHeight);
     const hudBottom = document.querySelector(".hud-stack")?.getBoundingClientRect().bottom ?? 0;
     const legendTop = document.querySelector(".map-legend")?.getBoundingClientRect().top ?? height;
-    let safeTop = Math.max(16, hudBottom + 16);
+    const labelReserve = this.driveTitle ? DRIVE_LABEL_RESERVE_CSS : 0;
+    let safeTop = Math.max(16, hudBottom + 16) + labelReserve;
     let safeBottom = Math.min(height - 16, legendTop - 16);
     if (safeBottom <= safeTop) {
       safeTop = 16;
@@ -1151,24 +1325,31 @@ export class SiliconGridRenderer {
     }
     const safeWidth = Math.max(1, width - 32);
     const safeHeight = Math.max(1, safeBottom - safeTop);
-    const zoomToFitWidth = safeWidth / (height * DIE_PACKAGE_WIDTH);
-    const zoomToFitHeight = safeHeight / (height * DIE_PACKAGE_HEIGHT);
-    const baseZoom = Math.max(0.25, Math.min(zoomToFitWidth, zoomToFitHeight));
+    // The overview always frames the die itself, so a scan starts close on the
+    // treemap instead of on the whole drive plate that surrounds it.
+    const fitWidth = TREEMAP_WORLD_WIDTH;
+    const fitHeight = TREEMAP_WORLD_HEIGHT;
+    const widthBudget = safeWidth * OVERVIEW_FIT_FRACTION;
+    const heightBudget = safeHeight * OVERVIEW_FIT_FRACTION;
+    const zoomToFitWidth = widthBudget / (height * fitWidth);
+    const zoomToFitHeight = heightBudget / (height * fitHeight);
+    const baseZoom = Math.max(0.05, Math.min(zoomToFitWidth, zoomToFitHeight));
     const maximumZ = this.targetExtrusion > 0
       ? hierarchyBase(maximumDepth) + MAX_EXTRUSION_HEIGHT
       : 0;
-    const projectedHeight =
-      DIE_PACKAGE_HEIGHT * Math.cos(pitch) + maximumZ * Math.sin(pitch);
+    const projectedHeight = fitHeight * Math.cos(pitch) + maximumZ * Math.sin(pitch);
     const zoom = preferredZoom ?? Math.max(
-      0.25,
-      Math.min(64, baseZoom * (DIE_PACKAGE_HEIGHT / Math.max(projectedHeight, 0.1)))
+      0.05,
+      Math.min(64, baseZoom * (fitHeight / Math.max(projectedHeight, 0.1)))
     );
     const safeCenterY = (safeTop + safeBottom) * 0.5;
+    const cameraX = 0.5;
+    const fitCenterY = 0.5;
     const cameraY =
-      0.5 -
+      fitCenterY -
       (safeCenterY / height - 0.5) / zoom -
       (maximumZ * 0.5 * Math.tan(pitch));
-    return { zoom, cameraY };
+    return { zoom, cameraX, cameraY };
   }
 
   public resetCamera(): void {
@@ -1206,6 +1387,7 @@ export class SiliconGridRenderer {
       } else {
         const fit = this.calculateFitCamera(pitch, this.getMaximumNodeDepth());
         this.targetZoom = fit.zoom;
+        this.targetCameraX = fit.cameraX;
         this.targetCameraY = fit.cameraY;
       }
     } else {
@@ -1225,6 +1407,7 @@ export class SiliconGridRenderer {
           this.saved2dZoom
         );
         this.targetZoom = fit.zoom;
+        this.targetCameraX = fit.cameraX;
         this.targetCameraY = fit.cameraY;
       }
       this.orbitVelocityYaw = 0;
@@ -1269,7 +1452,7 @@ export class SiliconGridRenderer {
   }
 
   private updateZoomHudState(): void {
-    const overview = Math.max(0.25, this.overviewZoom);
+    const overview = Math.max(0.05, this.overviewZoom);
     const zoomedIntoDie = this.focusPath !== null || this.zoom > overview * 1.45;
     if (zoomedIntoDie === this.zoomedIntoDie) {
       return;
@@ -1441,7 +1624,7 @@ export class SiliconGridRenderer {
     const cursorX = (event.clientX - bounds.left) / bounds.width - 0.5;
     const cursorY = (event.clientY - bounds.top) / bounds.height - 0.5;
     const aspectRatio = bounds.width / bounds.height;
-    const nextZoom = Math.min(64.0, Math.max(0.25, this.targetZoom * Math.exp(-event.deltaY * 0.001)));
+    const nextZoom = Math.min(64.0, Math.max(0.05, this.targetZoom * Math.exp(-event.deltaY * 0.001)));
     const cosPitch = Math.max(Math.cos(this.targetCameraPitch), 0.2);
     const cosYaw = Math.cos(this.targetCameraYaw);
     const sinYaw = Math.sin(this.targetCameraYaw);
@@ -1459,7 +1642,7 @@ export class SiliconGridRenderer {
     this.targetCameraY = anchorWorldY + nextOffsetY;
     this.targetZoom = nextZoom;
     this.cameraTransition = null;
-    if (this.focusPath && nextZoom <= Math.max(0.25, this.overviewZoom * 1.12)) {
+    if (this.focusPath && nextZoom <= Math.max(0.05, this.overviewZoom * 1.12)) {
       this.returnToOverview();
     }
   };
@@ -2120,11 +2303,7 @@ export class SiliconGridRenderer {
     gl.uniform1f(this.backgroundTimeLoc, elapsedSec);
     gl.uniform1f(this.backgroundDischargeLoc, dischargeAge);
     gl.uniform1f(this.backgroundZoomLoc, this.zoom);
-    const boardFadePosition = Math.max(0, Math.min(1, (this.zoom - 0.25) / 0.55));
-    const smoothBoardFade = boardFadePosition * boardFadePosition * (3 - 2 * boardFadePosition);
-    const storageBoardStrength = this.storageStyle === 0
-      ? 0
-      : (1 - smoothBoardFade) * 0.72;
+    const storageBoardStrength = this.getStorageBoardStrength();
     gl.uniform1f(this.backgroundStorageStyleLoc, this.storageStyle);
     gl.uniform1f(this.backgroundStorageBoardLoc, storageBoardStrength);
     gl.uniform1f(this.backgroundPitchLoc, this.cameraPitch);
@@ -2225,6 +2404,76 @@ export class SiliconGridRenderer {
     }
   }
 
+  /** Opacity of the storage blueprint; it fades out as the camera dives into the die. */
+  private getStorageBoardStrength(): number {
+    if (this.storageStyle === 0) {
+      return 0;
+    }
+    const worldWidth = storageBoardFrame(this.storageStyle).worldWidth;
+    const boardFitZoom = Math.max(
+      0.05,
+      Math.min(
+        this.pixelWidth / Math.max(1, this.pixelHeight) / worldWidth,
+        1 / 0.98
+      )
+    );
+    const fadePosition = Math.max(
+      0,
+      Math.min(1, (this.zoom - boardFitZoom) / (boardFitZoom * 0.3))
+    );
+    const smoothFade = fadePosition * fadePosition * (3 - 2 * fadePosition);
+    return (1 - smoothFade) * 0.95;
+  }
+
+  /**
+   * Places the drive plate above the framed hardware: centred on the drive when its
+   * blueprint is on screen, and above the die package when the plate has faded away.
+   */
+  private drawDrivePlate(dpr: number): void {
+    if (!this.driveTitle || this.pixelWidth === 0 || this.pixelHeight === 0) {
+      return;
+    }
+    const frame = this.storageStyle === 0 ? null : storageBoardFrame(this.storageStyle);
+    const boardStrength = frame ? Math.min(1, this.getStorageBoardStrength() / 0.95) : 0;
+    const centerX = frame ? 0.5 + (frame.centerX - 0.5) * boardStrength : 0.5;
+    // World Y grows downwards for both the die and the plate, so world 0 is the
+    // top edge of the treemap and the plate top edge is its own design origin.
+    const packageTopY = 0;
+    const plateTopY = frame ? frame.topY : packageTopY;
+    const topY = packageTopY + (plateTopY - packageTopY) * boardStrength;
+    const anchor = projectPoint(
+      this.viewProjectionMatrix,
+      centerX,
+      topY,
+      0,
+      this.pixelWidth,
+      this.pixelHeight
+    );
+    const frameTopCss = anchor.y / dpr;
+    const labelHeightCss = DRIVE_LABEL_LINE_CSS * (this.driveDetails ? 2 : 1);
+    const labelTopCss = frameTopCss - DRIVE_LABEL_GAP_CSS - labelHeightCss;
+    const fade = Math.max(0, Math.min(1, (labelTopCss - 4) / 28));
+    if (fade <= 0 || anchor.x < 24 * dpr || anchor.x > this.pixelWidth - 24 * dpr) {
+      return;
+    }
+    const context = this.labelContext;
+    context.save();
+    context.globalAlpha = fade;
+    context.textAlign = "center";
+    context.textBaseline = "top";
+    context.shadowColor = "rgba(0, 0, 0, 0.7)";
+    context.shadowBlur = 6 * dpr;
+    context.font = `600 ${14 * dpr}px "Cascadia Code", monospace`;
+    context.fillStyle = "rgba(226, 240, 252, 0.94)";
+    context.fillText(this.driveTitle, anchor.x, labelTopCss * dpr);
+    if (this.driveDetails) {
+      context.font = `500 ${12 * dpr}px "Cascadia Code", monospace`;
+      context.fillStyle = "rgba(151, 181, 202, 0.72)";
+      context.fillText(this.driveDetails, anchor.x, (labelTopCss + DRIVE_LABEL_LINE_CSS) * dpr);
+    }
+    context.restore();
+  }
+
   private drawNodeLabels(): void {
     const context = this.labelContext;
     context.clearRect(0, 0, this.pixelWidth, this.pixelHeight);
@@ -2240,47 +2489,7 @@ export class SiliconGridRenderer {
       return;
     }
     const dpr = this.pixelWidth / Math.max(1, this.canvas.clientWidth);
-    const markingStart = projectPoint(
-      this.viewProjectionMatrix,
-      0.32,
-      0.122,
-      0,
-      this.pixelWidth,
-      this.pixelHeight
-    );
-    const markingEnd = projectPoint(
-      this.viewProjectionMatrix,
-      0.68,
-      0.122,
-      0,
-      this.pixelWidth,
-      this.pixelHeight
-    );
-    const markingLength = Math.hypot(
-      markingEnd.x - markingStart.x,
-      markingEnd.y - markingStart.y
-    );
-    if (markingLength > 120 * dpr) {
-      const axisX = {
-        x: (markingEnd.x - markingStart.x) / markingLength,
-        y: (markingEnd.y - markingStart.y) / markingLength,
-      };
-      const markingCenterX = (markingStart.x + markingEnd.x) * 0.5;
-      const markingCenterY = (markingStart.y + markingEnd.y) * 0.5;
-      context.save();
-      context.setTransform(axisX.x, axisX.y, -axisX.y, axisX.x, markingCenterX, markingCenterY);
-      context.textAlign = "center";
-      context.font = `500 ${8 * dpr}px "Cascadia Code", monospace`;
-      context.fillStyle = "rgba(151, 181, 202, 0.68)";
-      context.textBaseline = "top";
-      context.fillText(this.driveTitle, 0, 0, markingLength);
-      if (this.driveDetails) {
-        context.font = `500 ${8.5 * dpr}px "Cascadia Code", monospace`;
-        context.fillStyle = "rgba(151, 181, 202, 0.58)";
-        context.fillText(this.driveDetails, 0, 11 * dpr, markingLength);
-      }
-      context.restore();
-    }
+    this.drawDrivePlate(dpr);
 
     const candidates: Array<{
       index: number;

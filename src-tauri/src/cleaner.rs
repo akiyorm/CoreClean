@@ -88,6 +88,12 @@ pub struct CleanerRule {
     pub max_size_bytes: Option<u64>,
     #[serde(default)]
     pub min_age_days: Option<u32>,
+    /// Capability key (browser, application family, or GPU vendor) that must exist on this host.
+    #[serde(default)]
+    pub requires: Option<String>,
+    /// Optional sub-group shown inside a category (for example the browser name).
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -394,6 +400,79 @@ pub fn glob_matches_ci(pattern: &str, candidate: &str) -> bool {
     pi == p.len()
 }
 
+/// Maximum number of concrete directories one wildcard target may expand to.
+const MAX_WILDCARD_TARGETS: usize = 32;
+
+/// Resolves `*` / `?` path segments (browser profiles, user-specific folders) to existing paths.
+///
+/// Targets without wildcards are returned unchanged so the common path stays allocation-cheap.
+fn expand_target_paths(pattern: &str) -> Vec<PathBuf> {
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return vec![PathBuf::from(pattern)];
+    }
+    if pattern.starts_with(r"\\") {
+        return Vec::new();
+    }
+
+    let mut current: Vec<String> = vec![String::new()];
+    for component in pattern.split(['\\', '/']).filter(|part| !part.is_empty()) {
+        let wildcard = component.contains('*') || component.contains('?');
+        let mut next: Vec<String> = Vec::new();
+        for base in &current {
+            if wildcard {
+                let Ok(entries) = std::fs::read_dir(base) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if glob_matches_ci(component, &name) {
+                        next.push(entry.path().to_string_lossy().into_owned());
+                        if next.len() >= MAX_WILDCARD_TARGETS {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let mut joined = base.clone();
+                if !joined.is_empty() {
+                    joined.push('\\');
+                }
+                joined.push_str(component);
+                next.push(joined);
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            return Vec::new();
+        }
+    }
+
+    current.sort();
+    current.dedup();
+    current.into_iter().map(PathBuf::from).collect()
+}
+
+/// Clears the Windows DNS resolver cache without ever showing a console window.
+fn flush_dns_resolver_cache() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let status = std::process::Command::new("ipconfig")
+        .arg("/flushdns")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|err| format!("failed to run ipconfig /flushdns: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("ipconfig /flushdns exited with {status}"))
+    }
+}
+
 /// Loads cleaner rules from `rules/cleaners.toml` on disk if present, falling back to `DEFAULT_CLEANERS_TOML`.
 pub fn load_cleaner_ruleset(custom_toml: Option<&str>) -> Result<CleanerRuleSet, String> {
     if let Some(raw) = custom_toml {
@@ -425,6 +504,7 @@ pub struct CleanerRuleView {
     pub rule_id: String,
     pub name: String,
     pub category: String,
+    pub group: Option<String>,
     pub description: String,
     pub default_enabled: bool,
     pub enabled: bool,
@@ -446,9 +526,13 @@ pub fn list_rule_views(
     let overrides =
         crate::rule_overrides::load_overrides_from(&resolve_audit_db_path(audit_db_path))
             .unwrap_or_default();
+    let capabilities = crate::detect::detect_capabilities();
     Ok(ruleset
         .cleaner
         .iter()
+        .filter(|rule| {
+            crate::detect::capability_available(rule.requires.as_deref(), &capabilities)
+        })
         .map(|rule| {
             let rule_override = overrides.get(&rule.id.to_ascii_lowercase());
             let scope = build_scope(rule, rule_override);
@@ -456,6 +540,7 @@ pub fn list_rule_views(
                 rule_id: rule.id.clone(),
                 name: rule.name.clone(),
                 category: rule.category.clone(),
+                group: rule.group.clone(),
                 description: rule.description.clone(),
                 default_enabled: rule.default_enabled,
                 enabled: rule_override
@@ -568,6 +653,7 @@ pub fn run_cleaner(
 ) -> Result<CleanReport, String> {
     let start_time = Instant::now();
     let ruleset = load_cleaner_ruleset(options.custom_rules_toml.as_deref())?;
+    let capabilities = crate::detect::detect_capabilities();
     let active_procs = running_process_names();
     let override_path = resolve_audit_db_path(options.audit_db_path.as_deref());
     let scope_overrides =
@@ -597,6 +683,9 @@ pub fn run_cleaner(
     let mut total_skipped_filtered: u64 = 0;
 
     for rule in &ruleset.cleaner {
+        if !crate::detect::capability_available(rule.requires.as_deref(), &capabilities) {
+            continue;
+        }
         let rule_override = scope_overrides.get(&rule.id.to_ascii_lowercase());
         let enabled = if selected_ids.is_empty() {
             rule_override
@@ -647,194 +736,225 @@ pub fn run_cleaner(
                 continue;
             }
 
-            let target_path = PathBuf::from(&expanded);
-            if !target_path.exists() {
-                continue;
-            }
-
-            if target.action.eq_ignore_ascii_case("vacuum") {
-                let vacuum_canon = canonicalize_win_path(&expanded);
-                let mut vacuum_identity: Option<TargetIdentity> = None;
-                if let (Some(idx_mut), Some(path_lookup)) =
-                    (index.as_deref_mut(), mft_path_lookup.as_ref())
-                {
-                    if let Some(node_idx) = path_lookup.find_node(idx_mut, &vacuum_canon) {
-                        vacuum_identity = identity_from_index(idx_mut, node_idx);
+            if target.action.eq_ignore_ascii_case("flush_dns") {
+                // The resolver cache lives in memory, so a dry run only reports the rule as ready.
+                if options.execute {
+                    if let Err(error) = flush_dns_resolver_cache() {
+                        summary.failed += 1;
+                        if issue_items.len() < MAX_RECORDED_IDENTITY_ISSUES {
+                            issue_items.push(CleanCandidateItem {
+                                rule_id: rule.id.clone(),
+                                rule_name: rule.name.clone(),
+                                path: expanded.clone(),
+                                size_bytes: 0,
+                                action: target.action.clone(),
+                                status: format!("ERROR: {error}"),
+                            });
+                        }
                     }
                 }
-                evaluate_vacuum_target(
-                    rule,
-                    target,
-                    &target_path,
-                    &active_procs,
-                    options.execute,
-                    IdentitySnapshot {
-                        expected: vacuum_identity,
-                        scanned: scanned_index,
-                    },
-                    &mut RuleAccounting {
-                        summary: &mut summary,
-                        sample_items: &mut sample_items,
-                        issue_items: &mut issue_items,
-                    },
-                );
                 continue;
             }
 
-            let mut candidate_files: Vec<PathBuf> = Vec::new();
-            let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-            collect_target_entries(
-                &target_path,
-                target.glob.as_deref(),
-                target.recursive,
-                target.delete_empty_dirs,
-                &mut candidate_files,
-                &mut candidate_dirs,
-                &mut summary,
-            );
-
-            for file_path in candidate_files {
-                let file_str = file_path.to_string_lossy().into_owned();
-                if is_safelisted_path(&file_str) {
+            for target_path in expand_target_paths(&expanded) {
+                if !target_path.exists() {
+                    continue;
+                }
+                let resolved = target_path.to_string_lossy().into_owned();
+                if is_safelisted_path(&resolved) {
                     summary.blocked_safelist += 1;
                     continue;
                 }
+                let target_path = target_path.as_path();
 
-                let canon = canonicalize_win_path(&file_str);
-                let metadata = std::fs::metadata(&file_path).ok();
-                let candidate_size = metadata.as_ref().map(|entry| entry.len()).unwrap_or(0);
-                if scope.is_excluded(&canon)
-                    || !scope.is_included(&canon)
-                    || !scope.size_allowed(candidate_size)
-                    || !scope.age_allowed(metadata.as_ref().and_then(|entry| entry.modified().ok()))
-                {
-                    summary.skipped_filtered += 1;
-                    if sample_items.len() < 120 {
-                        sample_items.push(CleanCandidateItem {
-                            rule_id: rule.id.clone(),
-                            rule_name: rule.name.clone(),
-                            path: file_str.clone(),
-                            size_bytes: candidate_size,
-                            action: target.action.clone(),
-                            status: String::from("FILTERED_BY_SCOPE"),
-                        });
+                if target.action.eq_ignore_ascii_case("vacuum") {
+                    let vacuum_canon = canonicalize_win_path(&resolved);
+                    let mut vacuum_identity: Option<TargetIdentity> = None;
+                    if let (Some(idx_mut), Some(path_lookup)) =
+                        (index.as_deref_mut(), mft_path_lookup.as_ref())
+                    {
+                        if let Some(node_idx) = path_lookup.find_node(idx_mut, &vacuum_canon) {
+                            vacuum_identity = identity_from_index(idx_mut, node_idx);
+                        }
                     }
+                    evaluate_vacuum_target(
+                        rule,
+                        target,
+                        target_path,
+                        &active_procs,
+                        options.execute,
+                        IdentitySnapshot {
+                            expected: vacuum_identity,
+                            scanned: scanned_index,
+                        },
+                        &mut RuleAccounting {
+                            summary: &mut summary,
+                            sample_items: &mut sample_items,
+                            issue_items: &mut issue_items,
+                        },
+                    );
                     continue;
                 }
 
-                let mut scan_identity: Option<TargetIdentity> = None;
-                if let (Some(idx_mut), Some(path_lookup)) =
-                    (index.as_deref_mut(), mft_path_lookup.as_ref())
-                {
-                    if let Some(node_idx) = path_lookup.find_node(idx_mut, &canon) {
-                        scan_identity = identity_from_index(idx_mut, node_idx);
-                        if let Some(node) = idx_mut.nodes.get_mut(node_idx) {
-                            node.flags |= NODE_FLAG_JUNK;
-                        }
-                    }
-                }
+                let mut candidate_files: Vec<PathBuf> = Vec::new();
+                let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+                collect_target_entries(
+                    target_path,
+                    target.glob.as_deref(),
+                    target.recursive,
+                    target.delete_empty_dirs,
+                    &mut candidate_files,
+                    &mut candidate_dirs,
+                    &mut summary,
+                );
 
-                let file_size = candidate_size;
-
-                // Pre-operation target identity verification: the path alone never authorizes a deletion.
-                let identity_verdict = match scan_identity {
-                    Some(expected) => verify_path_identity(&file_path, expected),
-                    None if scanned_index => {
-                        record_identity_rejection(
-                            rule,
-                            &file_str,
-                            file_size,
-                            "delete",
-                            String::from(
-                                "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
-                            ),
-                            &mut summary,
-                            &mut issue_items,
-                        );
+                for file_path in candidate_files {
+                    let file_str = file_path.to_string_lossy().into_owned();
+                    if is_safelisted_path(&file_str) {
+                        summary.blocked_safelist += 1;
                         continue;
                     }
-                    None => verify_path_available(&file_path),
-                };
-                match identity_verdict {
-                    IdentityVerdict::Verified => summary.identity_verified += 1,
-                    IdentityVerdict::Changed { expected, observed } => {
-                        record_identity_rejection(
-                            rule,
-                            &file_str,
-                            file_size,
-                            "delete",
-                            format!("SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"),
-                            &mut summary,
-                            &mut issue_items,
-                        );
+
+                    let canon = canonicalize_win_path(&file_str);
+                    let metadata = std::fs::metadata(&file_path).ok();
+                    let candidate_size = metadata.as_ref().map(|entry| entry.len()).unwrap_or(0);
+                    if scope.is_excluded(&canon)
+                        || !scope.is_included(&canon)
+                        || !scope.size_allowed(candidate_size)
+                        || !scope
+                            .age_allowed(metadata.as_ref().and_then(|entry| entry.modified().ok()))
+                    {
+                        summary.skipped_filtered += 1;
+                        if sample_items.len() < 120 {
+                            sample_items.push(CleanCandidateItem {
+                                rule_id: rule.id.clone(),
+                                rule_name: rule.name.clone(),
+                                path: file_str.clone(),
+                                size_bytes: candidate_size,
+                                action: target.action.clone(),
+                                status: String::from("FILTERED_BY_SCOPE"),
+                            });
+                        }
                         continue;
                     }
-                    IdentityVerdict::Unavailable(reason) => {
-                        record_identity_rejection(
-                            rule,
-                            &file_str,
-                            file_size,
-                            "delete",
-                            format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
-                            &mut summary,
-                            &mut issue_items,
-                        );
-                        continue;
+
+                    let mut scan_identity: Option<TargetIdentity> = None;
+                    if let (Some(idx_mut), Some(path_lookup)) =
+                        (index.as_deref_mut(), mft_path_lookup.as_ref())
+                    {
+                        if let Some(node_idx) = path_lookup.find_node(idx_mut, &canon) {
+                            scan_identity = identity_from_index(idx_mut, node_idx);
+                            if let Some(node) = idx_mut.nodes.get_mut(node_idx) {
+                                node.flags |= NODE_FLAG_JUNK;
+                            }
+                        }
+                    }
+
+                    let file_size = candidate_size;
+
+                    // Pre-operation target identity verification: the path alone never authorizes a deletion.
+                    let identity_verdict = match scan_identity {
+                        Some(expected) => verify_path_identity(&file_path, expected),
+                        None if scanned_index => {
+                            record_identity_rejection(
+                                rule,
+                                &file_str,
+                                file_size,
+                                "delete",
+                                String::from(
+                                    "SKIPPED_UNSCANNED_TARGET (path is not part of the MFT scan)",
+                                ),
+                                &mut summary,
+                                &mut issue_items,
+                            );
+                            continue;
+                        }
+                        None => verify_path_available(&file_path),
+                    };
+                    match identity_verdict {
+                        IdentityVerdict::Verified => summary.identity_verified += 1,
+                        IdentityVerdict::Changed { expected, observed } => {
+                            record_identity_rejection(
+                                rule,
+                                &file_str,
+                                file_size,
+                                "delete",
+                                format!(
+                                    "SKIPPED_IDENTITY_CHANGED (scan {expected}; live {observed})"
+                                ),
+                                &mut summary,
+                                &mut issue_items,
+                            );
+                            continue;
+                        }
+                        IdentityVerdict::Unavailable(reason) => {
+                            record_identity_rejection(
+                                rule,
+                                &file_str,
+                                file_size,
+                                "delete",
+                                format!("SKIPPED_IDENTITY_UNAVAILABLE ({reason})"),
+                                &mut summary,
+                                &mut issue_items,
+                            );
+                            continue;
+                        }
+                    }
+
+                    summary.matched_files += 1;
+                    summary.bytes_targeted = summary.bytes_targeted.saturating_add(file_size);
+
+                    let status = if !options.execute {
+                        String::from("DRY_RUN_READY")
+                    } else {
+                        match delete_file_win32(&file_path, options.schedule_locked_on_reboot) {
+                            DeleteOutcome::Deleted => {
+                                summary.bytes_freed = summary.bytes_freed.saturating_add(file_size);
+                                String::from("DELETED")
+                            }
+                            DeleteOutcome::ScheduledReboot => {
+                                summary.skipped_locked += 1;
+                                String::from("SCHEDULED_REBOOT")
+                            }
+                            DeleteOutcome::SkippedLocked => {
+                                summary.skipped_locked += 1;
+                                String::from("SKIPPED_LOCKED")
+                            }
+                            DeleteOutcome::Failed(msg) => {
+                                summary.failed += 1;
+                                format!("ERROR: {msg}")
+                            }
+                        }
+                    };
+
+                    let item = CleanCandidateItem {
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
+                        path: file_str,
+                        size_bytes: file_size,
+                        action: String::from("delete"),
+                        status,
+                    };
+                    if item.status == "SKIPPED_LOCKED"
+                        || item.status == "SCHEDULED_REBOOT"
+                        || item.status.starts_with("ERROR:")
+                    {
+                        issue_items.push(item.clone());
+                    }
+                    if sample_items.len() < 120 {
+                        sample_items.push(item);
                     }
                 }
 
-                summary.matched_files += 1;
-                summary.bytes_targeted = summary.bytes_targeted.saturating_add(file_size);
-
-                let status = if !options.execute {
-                    String::from("DRY_RUN_READY")
-                } else {
-                    match delete_file_win32(&file_path, options.schedule_locked_on_reboot) {
-                        DeleteOutcome::Deleted => {
-                            summary.bytes_freed = summary.bytes_freed.saturating_add(file_size);
-                            String::from("DELETED")
+                if options.execute && target.delete_empty_dirs {
+                    // Remove deepest empty subdirectories first.
+                    candidate_dirs
+                        .sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+                    for dir in candidate_dirs {
+                        let dir_str = dir.to_string_lossy();
+                        if !is_safelisted_path(&dir_str) {
+                            let _ = remove_empty_dir_win32(&dir);
                         }
-                        DeleteOutcome::ScheduledReboot => {
-                            summary.skipped_locked += 1;
-                            String::from("SCHEDULED_REBOOT")
-                        }
-                        DeleteOutcome::SkippedLocked => {
-                            summary.skipped_locked += 1;
-                            String::from("SKIPPED_LOCKED")
-                        }
-                        DeleteOutcome::Failed(msg) => {
-                            summary.failed += 1;
-                            format!("ERROR: {msg}")
-                        }
-                    }
-                };
-
-                let item = CleanCandidateItem {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    path: file_str,
-                    size_bytes: file_size,
-                    action: String::from("delete"),
-                    status,
-                };
-                if item.status == "SKIPPED_LOCKED"
-                    || item.status == "SCHEDULED_REBOOT"
-                    || item.status.starts_with("ERROR:")
-                {
-                    issue_items.push(item.clone());
-                }
-                if sample_items.len() < 120 {
-                    sample_items.push(item);
-                }
-            }
-
-            if options.execute && target.delete_empty_dirs {
-                // Remove deepest empty subdirectories first.
-                candidate_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                for dir in candidate_dirs {
-                    let dir_str = dir.to_string_lossy();
-                    if !is_safelisted_path(&dir_str) {
-                        let _ = remove_empty_dir_win32(&dir);
                     }
                 }
             }
@@ -1566,6 +1686,72 @@ mod tests {
         let ruleset = load_cleaner_ruleset(None).expect("embedded cleaners.toml must parse");
         assert!(ruleset.cleaner.len() >= 6);
         assert!(ruleset.cleaner.iter().any(|r| r.id == "windows_user_temp"));
+        for category in [
+            "Windows System",
+            "Windows Metro Cache",
+            "Web Browser Cache",
+            "Other Applications",
+            "Drivers",
+        ] {
+            assert!(
+                ruleset.cleaner.iter().any(|rule| rule.category == category),
+                "missing cleaner category '{category}'"
+            );
+        }
+        for category in ["Web Browser Cache", "Other Applications", "Drivers"] {
+            for rule in ruleset.cleaner.iter().filter(|rule| rule.category == category) {
+                assert!(
+                    rule.group.is_some(),
+                    "rule '{}' in '{category}' must declare a group",
+                    rule.id
+                );
+            }
+        }
+        for group in [
+            "Google Chrome",
+            "Microsoft Edge",
+            "Opera",
+            "Mozilla Firefox",
+            "Brave",
+            "Spotify",
+            "Discord",
+            "Adobe",
+            "NVIDIA",
+            "AMD",
+            "Intel",
+        ] {
+            assert!(
+                ruleset
+                    .cleaner
+                    .iter()
+                    .any(|rule| rule.group.as_deref() == Some(group)),
+                "missing cleaner group '{group}'"
+            );
+        }
+    }
+
+    #[test]
+    fn wildcard_targets_expand_to_existing_profile_directories() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let sandbox = std::env::temp_dir().join(format!("coreclean_wildcard_{ts}"));
+        std::fs::create_dir_all(sandbox.join("Profiles").join("abc.default").join("cache2"))
+            .expect("create first profile cache");
+        std::fs::create_dir_all(sandbox.join("Profiles").join("xyz.work").join("cache2"))
+            .expect("create second profile cache");
+
+        let pattern = format!(r"{}\Profiles\*\cache2", sandbox.display());
+        let expanded = expand_target_paths(&pattern);
+        assert_eq!(expanded.len(), 2);
+        assert!(expanded.iter().all(|path| path.ends_with("cache2")));
+
+        let plain = sandbox.join("Profiles").join("abc.default");
+        let direct = expand_target_paths(&plain.to_string_lossy());
+        assert_eq!(direct, vec![plain]);
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 
     #[test]

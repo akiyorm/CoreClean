@@ -10,7 +10,7 @@ use crate::mft::{
 use crate::snapshot::diff_kind_name;
 
 pub const MAX_VISIBLE_GPU_NODES: usize = 20_000;
-const MAX_DETAILED_CHILDREN: usize = 256;
+const MAX_DETAILED_CHILDREN: usize = 384;
 const MIN_DETAILED_CHILD_FRACTION: f64 = 0.005;
 const GPU_FLAG_DIRECTORY: f32 = 4.0;
 pub const GPU_FLAG_MICRO_AGGREGATE: f32 = 16.0;
