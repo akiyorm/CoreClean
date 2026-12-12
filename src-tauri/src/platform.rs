@@ -8,11 +8,18 @@ use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW,
-    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, BusTypeUsb,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
+    PropertyStandardQuery, STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+    StorageDeviceSeekPenaltyProperty,
+};
+use windows::Win32::System::WindowsProgramming::DRIVE_REMOVABLE;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     ILClone, ILFindLastID, ILRemoveLastID, SHOpenFolderAndSelectItems, SHParseDisplayName,
@@ -37,6 +44,22 @@ pub struct DiskTelemetry {
     pub changed_items: u64,
     pub io_active: bool,
     pub journal_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveDisplayInfo {
+    pub volume: String,
+    pub model_code: String,
+    pub title: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub file_system: String,
+    pub drive_type: String,
+}
+
+struct DriveHardwareInfo {
+    model_code: String,
+    drive_type: String,
 }
 
 pub struct DiskMonitor {
@@ -200,6 +223,213 @@ pub fn volume_capacity(volume_root: &str) -> Result<(u64, u64), String> {
     }
     .map_err(|error| format!("Failed to read the capacity of '{volume_root}': {error}"))?;
     Ok((total_bytes, free_bytes.min(total_bytes)))
+}
+
+/// Reads the selected drive's hardware model, friendly name, capacity, and file system.
+pub fn drive_display_info(volume_root: &str) -> Result<DriveDisplayInfo, String> {
+    let drive = volume_root
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .ok_or_else(|| String::from("The selected volume name is invalid."))?;
+    if volume_root.len() != 3
+        || !volume_root
+        .get(1..3)
+        .is_some_and(|suffix| suffix == ":\\")
+    {
+        return Err(String::from("Select a drive root such as 'C:\\'."));
+    }
+
+    let (total_bytes, free_bytes) = volume_capacity(volume_root)?;
+    let wide_root: Vec<u16> = volume_root.encode_utf16().chain([0]).collect();
+    let mut file_system = [0u16; 32];
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR::from_raw(wide_root.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut file_system),
+        )
+    }
+    .map_err(|error| format!("Failed to read the file system for '{volume_root}': {error}"))?;
+    let file_system_len = file_system
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(file_system.len());
+    let file_system = String::from_utf16_lossy(&file_system[..file_system_len]);
+
+    let hardware = query_volume_disk_model(drive).unwrap_or_else(|| DriveHardwareInfo {
+        model_code: format!("{drive}:"),
+        drive_type: String::from("Drive"),
+    });
+    let title = bundled_drive_title(&hardware.model_code)
+        .unwrap_or_else(|| hardware.model_code.clone());
+    Ok(DriveDisplayInfo {
+        volume: volume_root.to_string(),
+        model_code: hardware.model_code,
+        title,
+        total_bytes,
+        free_bytes,
+        file_system,
+        drive_type: hardware.drive_type,
+    })
+}
+
+fn bundled_drive_title(model_code: &str) -> Option<String> {
+    include_str!("../../windows_drive_names.txt")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(code, _)| code.trim().eq_ignore_ascii_case(model_code.trim()))
+        .map(|(_, title)| title.trim().to_string())
+}
+
+fn query_volume_disk_model(drive: char) -> Option<DriveHardwareInfo> {
+    let drive_root = format!("{drive}:\\");
+    let wide_drive_root: Vec<u16> = drive_root.encode_utf16().chain([0]).collect();
+    let is_removable_drive = unsafe { GetDriveTypeW(PCWSTR::from_raw(wide_drive_root.as_ptr())) }
+        == DRIVE_REMOVABLE;
+    let volume_device = format!(r"\\.\{drive}:");
+    let wide_volume: Vec<u16> = volume_device.encode_utf16().chain([0]).collect();
+    let volume_handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide_volume.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .ok()?;
+    if volume_handle == INVALID_HANDLE_VALUE || volume_handle.is_invalid() {
+        return None;
+    }
+    let volume_handle = VolumeHandle(volume_handle);
+    let mut extents = vec![0u64; 512];
+    let mut bytes_returned = 0u32;
+    unsafe {
+        DeviceIoControl(
+            volume_handle.0,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            None,
+            0,
+            Some(extents.as_mut_ptr().cast::<c_void>()),
+            u32::try_from(std::mem::size_of_val(extents.as_slice())).ok()?,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .ok()?;
+    if bytes_returned < 12 {
+        return None;
+    }
+    let disk_number = u32::from_ne_bytes(extents[1].to_ne_bytes()[..4].try_into().ok()?);
+
+    let disk_device = format!(r"\\.\PhysicalDrive{disk_number}");
+    let wide_disk: Vec<u16> = disk_device.encode_utf16().chain([0]).collect();
+    let disk_handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide_disk.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .ok()?;
+    if disk_handle == INVALID_HANDLE_VALUE || disk_handle.is_invalid() {
+        return None;
+    }
+    let disk_handle = VolumeHandle(disk_handle);
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        ..STORAGE_PROPERTY_QUERY::default()
+    };
+    let mut descriptor = vec![0u64; 512];
+    let mut descriptor_bytes = 0u32;
+    unsafe {
+        DeviceIoControl(
+            disk_handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>()),
+            u32::try_from(std::mem::size_of::<STORAGE_PROPERTY_QUERY>()).ok()?,
+            Some(descriptor.as_mut_ptr().cast::<c_void>()),
+            u32::try_from(std::mem::size_of_val(descriptor.as_slice())).ok()?,
+            Some(&mut descriptor_bytes),
+            None,
+        )
+    }
+    .ok()?;
+    let descriptor_bytes = usize::try_from(descriptor_bytes).ok()?;
+    if descriptor_bytes < 20 {
+        return None;
+    }
+    let descriptor = bytemuck::cast_slice::<u64, u8>(&descriptor);
+    let product_id_offset =
+        usize::try_from(u32::from_ne_bytes(descriptor.get(16..20)?.try_into().ok()?)).ok()?;
+    if product_id_offset == 0 || product_id_offset >= descriptor_bytes {
+        return None;
+    }
+    let descriptor = descriptor.get(..descriptor_bytes)?;
+    let bus_type = i32::from_ne_bytes(descriptor.get(28..32)?.try_into().ok()?);
+    let is_removable_usb = bus_type == BusTypeUsb.0
+        && (descriptor.get(10).copied()? != 0 || is_removable_drive);
+    let product_id = descriptor
+        .get(product_id_offset..)?
+        .split(|byte| *byte == 0)
+        .next()?;
+    let model = String::from_utf8_lossy(product_id).trim().to_string();
+    if model.is_empty() {
+        return None;
+    }
+    let drive_type = if is_removable_usb {
+        String::from("USB Flash")
+    } else if let Some(has_seek_penalty) = query_disk_seek_penalty(disk_handle.0) {
+        String::from(if has_seek_penalty { "HDD" } else { "SSD" })
+    } else {
+        let known_type = bundled_drive_title(&model).unwrap_or_else(|| model.clone());
+        if known_type.to_ascii_uppercase().contains("HDD") {
+            String::from("HDD")
+        } else if known_type.to_ascii_uppercase().contains("SSD") {
+            String::from("SSD")
+        } else {
+            String::from("Drive")
+        }
+    };
+    Some(DriveHardwareInfo {
+        model_code: model,
+        drive_type,
+    })
+}
+
+fn query_disk_seek_penalty(disk_handle: HANDLE) -> Option<bool> {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..STORAGE_PROPERTY_QUERY::default()
+    };
+    let mut descriptor = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut bytes_returned = 0u32;
+    unsafe {
+        DeviceIoControl(
+            disk_handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>()),
+            u32::try_from(std::mem::size_of::<STORAGE_PROPERTY_QUERY>()).ok()?,
+            Some((&mut descriptor as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast::<c_void>()),
+            u32::try_from(std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()).ok()?,
+            Some(&mut bytes_returned),
+            None,
+        )
+    }
+    .ok()?;
+    (bytes_returned >= 9).then_some(descriptor.IncursSeekPenalty != 0)
 }
 
 fn monitor_volume(volume: String, stop: Receiver<()>, snapshot: Arc<Mutex<DiskTelemetry>>) {

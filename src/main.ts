@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
 import { GpuNodeRect, SiliconGridRenderer } from "./renderer/silicon_grid";
 import { GPU_DIFF_KIND_NAMES, categoryColorForName } from "./types/ipc";
+import type { DriveDisplayInfo } from "./types/ipc";
 
 interface DirectoryStat {
   path: string;
@@ -144,18 +145,6 @@ interface VolumeHealth {
   fillProjection: string;
   fillProjectionStatus: string;
   snapshotBasis: number;
-}
-
-interface CachedIndexReport {
-  volume: string;
-  totalFiles: number;
-  totalDirs: number;
-  totalBytes: number;
-  elapsedMs: number;
-  savedUnix: number;
-  journalId: number;
-  journalNextUsn: number;
-  nodeCount: number;
 }
 
 interface IncrementalSyncReport {
@@ -462,7 +451,9 @@ class HudController {
   private junkHighlightHandler: ((enabled: boolean) => void) | null = null;
   private scanStartHandler: (() => void) | null = null;
   private scanFailureHandler: (() => void) | null = null;
+  private scanCompleteHandler: ((volume: string) => void) | null = null;
   private volumeChangeHandler: ((volume: string) => void) | null = null;
+  private readonly volumeDeviceTypes = new Map<string, string>();
   private openFolderHandler: ((node: GpuNodeRect, path: string) => void) | null = null;
   private openExplorerHandler: ((nodeIndex: number) => Promise<void>) | null = null;
   private lastStatusText = "";
@@ -1145,6 +1136,10 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     this.scanFailureHandler = handler;
   }
 
+  public setScanCompleteHandler(handler: (volume: string) => void): void {
+    this.scanCompleteHandler = handler;
+  }
+
   public setVolumeChangeHandler(handler: (volume: string) => void): void {
     this.volumeChangeHandler = handler;
   }
@@ -1627,7 +1622,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     for (const vol of volumes) {
       const option = document.createElement("option");
       option.value = vol;
-      option.textContent = `${vol} (NTFS)`;
+      option.textContent = `${vol} (${this.volumeDeviceTypes.get(vol.toLowerCase()) ?? "Drive"})`;
       if (vol === currentValue) {
         option.selected = true;
       }
@@ -1635,6 +1630,17 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
     }
     this.volumeSelectEl.replaceChildren(fragment);
     this.volumeChangeHandler?.(this.volumeSelectEl.value);
+  }
+
+  public setVolumeDeviceType(volume: string, driveType: string): void {
+    const key = volume.toLowerCase();
+    this.volumeDeviceTypes.set(key, driveType);
+    const option = Array.from(this.volumeSelectEl.options).find(
+      (candidate) => candidate.value.toLowerCase() === key
+    );
+    if (option) {
+      option.textContent = `${volume} (${driveType})`;
+    }
   }
 
   private setBusyState(isBusy: boolean): void {
@@ -1667,6 +1673,7 @@ this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
       await startDiskMonitor(volume, this);
       this.setScanBaselineReady(true);
       this.rootPathHandler?.(summary.volume);
+      this.scanCompleteHandler?.(summary.volume);
       this.setReclaimableTotal(null);
       this.clearSearchResults();
       void this.refreshScanDiff();
@@ -2480,44 +2487,20 @@ async function hydrateVolumes(hud: HudController): Promise<void> {
   }
   try {
     const volumes = await invoke<string[]>("get_ntfs_volumes");
+    await Promise.all(
+      volumes.map(async (volume) => {
+        try {
+          const info = await invoke<DriveDisplayInfo>("get_drive_display_info", { volume });
+          hud.setVolumeDeviceType(volume, info.drive_type);
+        } catch (error) {
+          console.warn(`Failed to identify drive type for ${volume}:`, error);
+          hud.setVolumeDeviceType(volume, "Drive");
+        }
+      })
+    );
     hud.syncVolumes(volumes);
   } catch (err) {
     console.warn("Failed to enumerate NTFS volumes via IPC:", err);
-  }
-}
-
-async function bootCachedIndex(
-  hud: HudController,
-  renderer: SiliconGridRenderer
-): Promise<void> {
-  if (!("__TAURI_INTERNALS__" in window)) {
-    return;
-  }
-  const volume = hud.currentVolume();
-  try {
-    const cached = await invoke<CachedIndexReport | null>("load_cached_index", { volume });
-    if (!cached) {
-      return;
-    }
-    renderer.setRootPath(cached.volume);
-    hud.setScanBaselineReady(true);
-    hud.setReclaimableTotal(null);
-    renderer.refreshGpuNodes();
-    void hud.refreshLayoutStatus();
-    void hud.refreshScanDiff();
-    void hud.refreshVolumeHealth();
-    hud.setStatus(
-      `Instant reopen · cached index for ${cached.volume} ` +
-        `(${cached.totalFiles.toLocaleString("en-US")} files, ${formatBytesHuman(cached.totalBytes)})`,
-      true
-    );
-    await startDiskMonitor(cached.volume, hud);
-    const report = await invoke<IncrementalSyncReport>("sync_index_incremental");
-    hud.applyIncrementalReport(report);
-    renderer.refreshGpuNodes();
-    void hud.refreshVolumeHealth();
-  } catch (error) {
-    hud.setStatus(`Cached index unavailable: ${String(error)}`, false);
   }
 }
 
@@ -2554,8 +2537,8 @@ function bootstrap(): void {
     onNodeSelect: (node, clientX) => {
       // Left-click only navigates the die. The inspector card opens exclusively
       // from the right-click "Inspect Details" action.
-      if (node && clientX >= 0 && node.isDirectory) {
-        renderer.drillInto(node, node.path);
+      if (node && clientX >= 0) {
+        renderer.drillIntoContainingFolder(node);
       }
     },
     onNodeContextMenu: (node, clientX, clientY) => {
@@ -2567,9 +2550,28 @@ function bootstrap(): void {
     onOrbitHintChange: (active) => hud.setOrbitHint(active),
     onZoomStateChange: (zoomed) => hud.setDieZoomState(zoomed),
   });
+  let scannedDriveInfoRequest = 0;
+  const refreshScannedDriveInfo = async (volume: string): Promise<void> => {
+    const request = ++scannedDriveInfoRequest;
+    try {
+      const info = await invoke<DriveDisplayInfo>("get_drive_display_info", { volume });
+      if (request === scannedDriveInfoRequest) {
+        renderer.setDriveDisplayInfo(info);
+        if (hud.currentVolume().toLowerCase() === volume.toLowerCase()) {
+          hud.setVolumeDeviceType(volume, info.drive_type);
+        }
+      }
+    } catch (error) {
+      console.warn("Failed to read the scanned drive's display information:", error);
+    }
+  };
   hud.setMapUpdateHandler((discharge) => renderer.refreshGpuNodes(discharge));
   hud.setScanStartHandler(() => renderer.beginLoading("Indexing MFT & Building Die Topology..."));
   hud.setScanFailureHandler(() => renderer.cancelLoading());
+  hud.setScanCompleteHandler((volume) => {
+    renderer.setDieVisible(true);
+    void refreshScannedDriveInfo(volume);
+  });
   hud.setVolumeChangeHandler((volume) => {
     hud.setScanBaselineReady(false);
     void startDiskMonitor(volume, hud);
@@ -2608,7 +2610,7 @@ function bootstrap(): void {
   });
 
   renderer.start();
-  void hydrateVolumes(hud).then(() => bootCachedIndex(hud, renderer));
+  void hydrateVolumes(hud);
   void hud.refreshVolumeHealth();
   const titlebar = document.querySelector<HTMLElement>(".titlebar");
   if (titlebar) {

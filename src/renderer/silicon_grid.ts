@@ -6,7 +6,7 @@ import {
   validateGpuNodeMetadataBuffers,
   wrapGpuNodeBuffer,
 } from "../types/ipc";
-import type { GpuNodeMetadata, GpuNodeMetadataBuffers } from "../types/ipc";
+import type { DriveDisplayInfo, GpuNodeMetadata, GpuNodeMetadataBuffers } from "../types/ipc";
 
 const BACKGROUND_VERTEX_SHADER_SOURCE = `#version 300 es
 precision highp float;
@@ -37,6 +37,8 @@ uniform float u_time;
 uniform float u_discharge_age;
 uniform float u_aspect_ratio;
 uniform float u_zoom;
+uniform float u_storage_style;
+uniform float u_storage_board;
 uniform float u_pitch;
 uniform float u_yaw;
 
@@ -80,6 +82,45 @@ void main() {
   float majorGrid = gridLine(px, 192.0, 1.15);
   color += vec3(0.055, 0.048, 0.105) * minorGrid * 0.10;
   color += vec3(0.085, 0.074, 0.150) * majorGrid * 0.12;
+  vec2 boardEdge = abs(worldPos - vec2(0.5)) - vec2(1.34, 0.49);
+  float boardDistance = length(max(boardEdge, 0.0)) + min(max(boardEdge.x, boardEdge.y), 0.0) - 0.035;
+  float boardInside = 1.0 - step(0.0, boardDistance);
+  float boardOutline = 1.0 - smoothstep(0.0015, 0.004, abs(boardDistance));
+  vec3 boardAccent = mix(vec3(0.16, 0.54, 0.48), vec3(0.34, 0.48, 0.67), step(1.5, u_storage_style));
+  color = mix(color, vec3(0.025, 0.045, 0.075), boardInside * u_storage_board * 0.42);
+  color += boardAccent * boardOutline * u_storage_board * 0.34;
+  float boardRoute = trace(worldPos, vec2(-0.78, 0.025), vec2(1.78, 0.025), 0.0018)
+    + trace(worldPos, vec2(-0.78, 0.975), vec2(1.78, 0.975), 0.0018)
+    + trace(worldPos, vec2(-0.78, 0.22), vec2(0.02, 0.22), 0.0012)
+    + trace(worldPos, vec2(0.98, 0.78), vec2(1.78, 0.78), 0.0012);
+  color += boardAccent * boardRoute * u_storage_board * 0.24;
+  float sideModuleEdge = 1.0 - smoothstep(0.0015, 0.004, abs(abs(worldPos.x - 0.5) - 0.91));
+  float sideModuleSpan = step(0.28, worldPos.y) * (1.0 - step(0.72, worldPos.y));
+  color += boardAccent * sideModuleEdge * sideModuleSpan * u_storage_board * 0.27;
+  float connectorPads = 0.0;
+  for (int pad = 0; pad < 8; pad++) {
+    float padY = 0.27 + float(pad) * 0.065;
+    connectorPads += trace(worldPos, vec2(1.72, padY), vec2(1.79, padY), 0.006);
+  }
+  color += vec3(0.62, 0.42, 0.16) * connectorPads * step(0.5, u_storage_style)
+    * (1.0 - step(2.5, u_storage_style)) * u_storage_board * 0.22;
+  float signalPhase = fract(u_time * 0.085);
+  float signalX = mix(-0.76, 1.76, signalPhase);
+  float signalTrack = exp(-abs(worldPos.y - 0.025) * 100.0)
+    + exp(-abs(worldPos.y - 0.975) * 100.0);
+  float storageSignal = exp(-abs(worldPos.x - signalX) * 44.0) * signalTrack;
+  color += boardAccent * storageSignal * step(0.5, u_storage_style)
+    * (1.0 - step(2.5, u_storage_style)) * u_storage_board * 0.38;
+  float platterRadius = length(worldPos - vec2(0.5));
+  float platterRings = (1.0 - smoothstep(0.0015, 0.004, abs(platterRadius - 0.57)))
+    + (1.0 - smoothstep(0.0015, 0.004, abs(platterRadius - 0.68)));
+  float platterAngle = u_time * 0.22;
+  vec2 platterHeadTip = vec2(0.5) + vec2(cos(platterAngle), sin(platterAngle)) * 0.72;
+  float platterHead = trace(worldPos, vec2(0.5), platterHeadTip, 0.0018);
+  float headPulse = exp(-length(worldPos - platterHeadTip) * 48.0);
+  color += vec3(0.42, 0.48, 0.58) * (platterRings + platterHead) * step(2.5, u_storage_style)
+    * u_storage_board * 0.2;
+  color += vec3(0.58, 0.68, 0.82) * headPulse * step(2.5, u_storage_style) * u_storage_board * 0.22;
   const vec2 PACKAGE_MIN = vec2(0.045, 0.105);
   const vec2 PACKAGE_MAX = vec2(0.955, 0.895);
   const vec2 CONTENT_MIN = vec2(0.08, 0.15);
@@ -107,51 +148,10 @@ void main() {
     trace(worldPos, vec2(0.075, 0.87), vec2(0.925, 0.87), traceWidth) +
     trace(worldPos, vec2(0.065, 0.13), vec2(0.065, 0.87), traceWidth) +
     trace(worldPos, vec2(0.935, 0.13), vec2(0.935, 0.87), traceWidth);
-  float fiducials =
-    trace(worldPos, vec2(0.045, 0.105), vec2(0.075, 0.105), traceWidth) +
-    trace(worldPos, vec2(0.045, 0.105), vec2(0.045, 0.135), traceWidth) +
-    trace(worldPos, vec2(0.955, 0.105), vec2(0.925, 0.105), traceWidth) +
-    trace(worldPos, vec2(0.955, 0.105), vec2(0.955, 0.135), traceWidth) +
-    trace(worldPos, vec2(0.045, 0.895), vec2(0.075, 0.895), traceWidth) +
-    trace(worldPos, vec2(0.045, 0.895), vec2(0.045, 0.865), traceWidth) +
-    trace(worldPos, vec2(0.955, 0.895), vec2(0.925, 0.895), traceWidth) +
-    trace(worldPos, vec2(0.955, 0.895), vec2(0.955, 0.865), traceWidth);
   float diePixelSpan = min(PACKAGE_MAX.x - PACKAGE_MIN.x, PACKAGE_MAX.y - PACKAGE_MIN.y) * packageScale;
   float traceLod = smoothstep(700.0, 1300.0, diePixelSpan);
   float routePulse = 0.5;
   color += vec3(0.10, 0.39, 0.50) * traceMask * (0.25 + 0.13 * routePulse) * traceLod;
-  color += vec3(0.23, 0.54, 0.68) * fiducials * 0.48;
-  float viaMask =
-    exp(-length(worldPos - vec2(0.065, 0.13)) * packageScale * 0.8) +
-    exp(-length(worldPos - vec2(0.935, 0.13)) * packageScale * 0.8) +
-    exp(-length(worldPos - vec2(0.065, 0.87)) * packageScale * 0.8) +
-    exp(-length(worldPos - vec2(0.935, 0.87)) * packageScale * 0.8);
-  color += vec3(0.18, 0.53, 0.61) * viaMask * (0.12 + 0.05 * routePulse) * traceLod;
-
-  float padSegmentX = 1.0 - smoothstep(
-    0.20,
-    0.34,
-    abs(fract((worldPos.x - 0.095) * 52.0) - 0.5)
-  );
-  float padSegmentY = 1.0 - smoothstep(
-    0.19,
-    0.32,
-    abs(fract((worldPos.y - 0.15) * 42.0) - 0.5)
-  );
-  float horizontalPadRow =
-    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.y - 0.119))) +
-    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.y - 0.881)));
-  float verticalPadRow =
-    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.x - 0.054))) +
-    (1.0 - smoothstep(0.002, 0.006, abs(worldPos.x - 0.946)));
-  float contactPads = clamp(
-    horizontalPadRow * padSegmentX * step(0.09, worldPos.x) * step(worldPos.x, 0.91) +
-    verticalPadRow * padSegmentY * step(0.15, worldPos.y) * step(worldPos.y, 0.85),
-    0.0,
-    1.0
-  ) * (1.0 - insideContent);
-  color += vec3(0.94, 0.52, 0.19) * contactPads * 0.72;
-  color += vec3(1.0, 0.76, 0.42) * contactPads * (0.2 + 0.1 * routePulse);
   float etchedMarkings =
     trace(worldPos, vec2(0.34, 0.122), vec2(0.39, 0.122), traceWidth * 0.45) +
     trace(worldPos, vec2(0.41, 0.122), vec2(0.42, 0.122), traceWidth * 0.35) +
@@ -715,6 +715,8 @@ export class SiliconGridRenderer {
   private backgroundTimeLoc: WebGLUniformLocation | null = null;
   private backgroundDischargeLoc: WebGLUniformLocation | null = null;
   private backgroundZoomLoc: WebGLUniformLocation | null = null;
+  private backgroundStorageStyleLoc: WebGLUniformLocation | null = null;
+  private backgroundStorageBoardLoc: WebGLUniformLocation | null = null;
   private backgroundPitchLoc: WebGLUniformLocation | null = null;
   private backgroundYawLoc: WebGLUniformLocation | null = null;
   private nodeResolutionLoc: WebGLUniformLocation | null = null;
@@ -789,6 +791,9 @@ export class SiliconGridRenderer {
   private suppressClickUntilMs = 0;
   private overlayDirty = true;
   private highlightJunk = true;
+  private storageStyle = 0;
+  private driveTitle = "";
+  private driveDetails = "";
   private navigation: Array<{ path: string; rootId: number; rect?: GpuNodeRect }> = [];
   private volumeRootPath = "C:\\";
   private focusPath: string | null = null;
@@ -818,6 +823,7 @@ export class SiliconGridRenderer {
   constructor(options: SiliconRendererOptions) {
     this.canvas = options.canvas;
     this.labelCanvas = options.labelCanvas;
+    this.setDieVisible(false);
     const labelContext = this.labelCanvas.getContext("2d");
     if (!labelContext) {
       throw new Error("Failed to initialize the on-die text overlay.");
@@ -902,6 +908,12 @@ export class SiliconGridRenderer {
     this.onLoadStateChange(null);
   }
 
+  public setDieVisible(visible: boolean): void {
+    const visibility = visible ? "visible" : "hidden";
+    this.canvas.style.visibility = visibility;
+    this.labelCanvas.style.visibility = visibility;
+  }
+
   public setCategoryVisibility(categoryId: number, visible: boolean): void {
     if (visible) {
       this.visibleCategories.add(categoryId);
@@ -918,6 +930,26 @@ export class SiliconGridRenderer {
   public setRootPath(path: string): void {
     this.volumeRootPath = path.endsWith("\\") ? path : `${path}\\`;
     this.returnToOverview();
+  }
+
+  public setDriveDisplayInfo(info: DriveDisplayInfo | null): void {
+    if (!info) {
+      this.driveTitle = "";
+      this.driveDetails = "";
+      this.storageStyle = 0;
+      this.overlayDirty = true;
+      return;
+    }
+    this.storageStyle = info.drive_type === "SSD" ? 1 : info.drive_type === "USB Flash" ? 2 : info.drive_type === "HDD" ? 3 : 0;
+    this.driveTitle = info.title || info.model_code || info.volume;
+    const gibibyte = 1024 ** 3;
+    const formatGigabytes = (bytes: number): string =>
+      new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
+        bytes / gibibyte
+      );
+    const usedBytes = Math.max(0, info.total_bytes - info.free_bytes);
+    this.driveDetails = `${formatGigabytes(usedBytes)} GB USED / ${formatGigabytes(info.free_bytes)} GB FREE · ${info.file_system}`;
+    this.overlayDirty = true;
   }
 
   public drillInto(node: GpuNodeRect, path: string): void {
@@ -954,6 +986,23 @@ export class SiliconGridRenderer {
     this.rebuildFilteredInstances();
     this.focusCameraOn(node);
     this.onPathChange(path, this.navigation.length - 1);
+  }
+
+  public drillIntoContainingFolder(node: GpuNodeRect): void {
+    if (node.isDirectory) {
+      this.drillInto(node, node.path);
+      return;
+    }
+    if (node.parentNodeIndex === 5) {
+      this.returnToOverview();
+      return;
+    }
+    const parent = this.getVisibleNodeRects().find(
+      (candidate) => candidate.nodeIndex === node.parentNodeIndex && candidate.isDirectory
+    );
+    if (parent) {
+      this.drillInto(parent, parent.path);
+    }
   }
 
   public navigateToBreadcrumb(index: number): void {
@@ -1274,6 +1323,8 @@ export class SiliconGridRenderer {
     this.backgroundTimeLoc = gl.getUniformLocation(this.backgroundProgram, "u_time");
     this.backgroundDischargeLoc = gl.getUniformLocation(this.backgroundProgram, "u_discharge_age");
     this.backgroundZoomLoc = gl.getUniformLocation(this.backgroundProgram, "u_zoom");
+    this.backgroundStorageStyleLoc = gl.getUniformLocation(this.backgroundProgram, "u_storage_style");
+    this.backgroundStorageBoardLoc = gl.getUniformLocation(this.backgroundProgram, "u_storage_board");
     this.backgroundPitchLoc = gl.getUniformLocation(this.backgroundProgram, "u_pitch");
     this.backgroundYawLoc = gl.getUniformLocation(this.backgroundProgram, "u_yaw");
     this.nodeResolutionLoc = gl.getUniformLocation(this.nodeProgram, "u_resolution");
@@ -2069,6 +2120,13 @@ export class SiliconGridRenderer {
     gl.uniform1f(this.backgroundTimeLoc, elapsedSec);
     gl.uniform1f(this.backgroundDischargeLoc, dischargeAge);
     gl.uniform1f(this.backgroundZoomLoc, this.zoom);
+    const boardFadePosition = Math.max(0, Math.min(1, (this.zoom - 0.25) / 0.55));
+    const smoothBoardFade = boardFadePosition * boardFadePosition * (3 - 2 * boardFadePosition);
+    const storageBoardStrength = this.storageStyle === 0
+      ? 0
+      : (1 - smoothBoardFade) * 0.72;
+    gl.uniform1f(this.backgroundStorageStyleLoc, this.storageStyle);
+    gl.uniform1f(this.backgroundStorageBoardLoc, storageBoardStrength);
     gl.uniform1f(this.backgroundPitchLoc, this.cameraPitch);
     gl.uniform1f(this.backgroundYawLoc, this.cameraYaw);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -2207,12 +2265,20 @@ export class SiliconGridRenderer {
         x: (markingEnd.x - markingStart.x) / markingLength,
         y: (markingEnd.y - markingStart.y) / markingLength,
       };
+      const markingCenterX = (markingStart.x + markingEnd.x) * 0.5;
+      const markingCenterY = (markingStart.y + markingEnd.y) * 0.5;
       context.save();
-      context.setTransform(axisX.x, axisX.y, -axisX.y, axisX.x, markingStart.x, markingStart.y);
+      context.setTransform(axisX.x, axisX.y, -axisX.y, axisX.x, markingCenterX, markingCenterY);
+      context.textAlign = "center";
       context.font = `500 ${8 * dpr}px "Cascadia Code", monospace`;
       context.fillStyle = "rgba(151, 181, 202, 0.68)";
       context.textBaseline = "top";
-      context.fillText("CORECLEAN / NTFS MFT / GPU IPC 32B", 0, 0, markingLength);
+      context.fillText(this.driveTitle, 0, 0, markingLength);
+      if (this.driveDetails) {
+        context.font = `500 ${8.5 * dpr}px "Cascadia Code", monospace`;
+        context.fillStyle = "rgba(151, 181, 202, 0.58)";
+        context.fillText(this.driveDetails, 0, 11 * dpr, markingLength);
+      }
       context.restore();
     }
 

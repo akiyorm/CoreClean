@@ -47,6 +47,16 @@ export interface GpuNodeMetadataBuffers {
   labels: string[];
 }
 
+export interface DriveDisplayInfo {
+  volume: string;
+  model_code: string;
+  title: string;
+  total_bytes: number;
+  free_bytes: number;
+  file_system: string;
+  drive_type: string;
+}
+
 export const enum GpuNodeField {
   X = 0,
   Y = 1,

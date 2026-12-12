@@ -1101,6 +1101,13 @@ mod app_runtime {
             .map_err(|err| format!("Saved search worker thread panicked: {err}"))?
     }
 
+    #[tauri::command]
+    async fn get_drive_display_info(volume: String) -> Result<platform::DriveDisplayInfo, String> {
+        tauri::async_runtime::spawn_blocking(move || platform::drive_display_info(&volume))
+            .await
+            .map_err(|err| format!("Drive information worker thread panicked: {err}"))?
+    }
+
     /// Reads live capacity, USN journal health, and the SQLite-backed fill projection.
     #[tauri::command]
     async fn get_volume_health(
@@ -1201,7 +1208,8 @@ mod app_runtime {
                 list_saved_searches,
                 save_search,
                 delete_saved_search,
-                get_volume_health
+                get_volume_health,
+                get_drive_display_info
             ])
             .setup(|app| {
                 if let Some(window) = app.get_webview_window("main") {
