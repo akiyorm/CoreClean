@@ -23,7 +23,7 @@
           <div class="titlebar-brand" data-tauri-drag-region>
             <span class="brand-die-icon" aria-hidden="true" data-tauri-drag-region></span>
             <span class="brand-title" data-tauri-drag-region>CoreClean</span>
-            <span class="version-badge" data-tauri-drag-region>core1.0_.v5.26dc4-0050</span>
+            <span class="version-badge" data-tauri-drag-region>core1.0_.v6.26dc4-0449</span>
           </div>
 
           <div class="titlebar-scan-controls">
@@ -80,6 +80,10 @@
           </div>
 
           <div class="titlebar-right">
+            <button id="btn-view-toggle" type="button" class="titlebar-icon-button view-toggle-button" title="Switch to 3D view" aria-label="Switch to 3D view" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 8.2 4.6v9.2L12 21.2l-8.2-4.6V7.4L12 2.8Z"/><path d="m3.8 7.4 8.2 4.7 8.2-4.7M12 12.1v9.1"/></svg>
+            </button>
+            <span id="orbit-hint" class="orbit-hint" role="status" aria-live="polite" aria-hidden="true" hidden>Orbit / Tilt View</span>
             <button id="btn-audit-toggle" type="button" class="titlebar-icon-button" title="Open settings and audit history" aria-label="Settings and audit history">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.5 1.2-1.5 2.6-1.8-.7a8.5 8.5 0 0 1-1.6.9l-.3 1.9h-3l-.3-1.9a8.5 8.5 0 0 1-1.6-.9l-1.8.7-1.5-2.6 1.5-1.2a8.5 8.5 0 0 1 0-1.9l-1.5-1.2 1.5-2.6 1.8.7a8.5 8.5 0 0 1 1.6-.9l.3-1.9h3l.3 1.9a8.5 8.5 0 0 1 1.6.9l1.8-.7 1.5 2.6-1.5 1.2a8.5 8.5 0 0 1 0 1.8Z"/></svg>
             </button>
@@ -107,29 +111,6 @@
               <button type="button" class="filter-toggle" data-category="2" aria-pressed="true">User Data</button>
               <button type="button" class="filter-toggle" data-category="3" aria-pressed="true">Media</button>
             </div>
-          </div>
-
-          <div class="rail-group">
-            <span class="rail-label">View</span>
-            <div
-              class="view-mode-switch"
-              role="group"
-              aria-label="Map view mode"
-              title="Switch between a top-down blueprint and an extruded view. Press 3 or focus the map and press Tab; hold Space and drag, or middle-drag, to orbit."
-            >
-              <button id="btn-view-2d" type="button" aria-pressed="true">2D View</button>
-              <button id="btn-view-3d" type="button" aria-pressed="false">3D View</button>
-            </div>
-            <span
-              id="orbit-hint"
-              class="orbit-hint"
-              role="status"
-              aria-live="polite"
-              aria-hidden="true"
-              hidden
-            >
-              Orbit / Tilt View
-            </span>
           </div>
 
           <div class="rail-actions">
@@ -177,11 +158,11 @@
         <span class="legend-item"><i class="legend-swatch legend-system"></i>System</span>
         <span class="legend-item"><i class="legend-swatch legend-apps"></i>Applications</span>
         <span class="legend-item"><i class="legend-swatch legend-user"></i>User Data</span>
-        <span class="legend-item"><i class="legend-swatch legend-media"></i>Media/Games</span>
-        <button id="btn-highlight-junk" type="button" class="highlight-toggle" aria-pressed="true">
+        <span class="legend-item"><i class="legend-swatch legend-media"></i>Media</span>
+        <button id="btn-highlight-junk" type="button" class="highlight-toggle" aria-pressed="true" hidden>
           Highlight Junk
         </button>
-        <span id="reclaimable-total" class="reclaimable-total">Reclaimable: Run Preview</span>
+        <span id="reclaimable-total" class="reclaimable-total" hidden>Reclaimable: Run Preview</span>
         <span id="layout-status" class="layout-status" title="Layout memory budget and simplification state" hidden></span>
       </div>
 
@@ -222,7 +203,15 @@
 
       <aside id="map-hover-callout" class="map-hover-callout" aria-hidden="true" hidden>
         <strong id="map-hover-name"></strong>
-        <span id="map-hover-category"></span>
+        <div class="map-hover-badges">
+          <span id="map-hover-category"></span>
+          <span id="map-hover-win32" hidden><span aria-hidden="true">🔒</span> Win32</span>
+          <span id="map-hover-large" hidden>Large</span>
+        </div>
+        <div id="map-hover-caution" class="map-hover-caution" hidden>
+          <strong>CAUTION!</strong>
+          <span>Likely compressed game or app data.</span>
+        </div>
         <span id="map-hover-size"></span>
       </aside>
 
@@ -349,3 +338,4 @@
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
+

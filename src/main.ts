@@ -313,6 +313,60 @@ function formatBytesHuman(bytes: number): string {
   return idx === 0 ? `${bytes} B` : `${value.toFixed(2)} ${units[idx]}`;
 }
 
+const IMAGE_MEDIA_EXTENSIONS = new Set([
+  "jpg", "jpeg", "heic", "svg", "webp", "heif", "avif", "bmp", "tiff", "tif",
+  "dib", "exr", "hdr", "eps", "cr2", "nef", "arw", "dng", "tga", "png", "gif",
+]);
+const ADOBE_HOVER_LABELS: Record<string, { label: string; color: string }> = {
+  psd: { label: "Photoshop Media", color: "#31c8d7" },
+  psb: { label: "Photoshop Media", color: "#31c8d7" },
+  ai: { label: "Illustrator Media", color: "#ff9a00" },
+  aep: { label: "After Effects Media", color: "#9999ff" },
+  aepx: { label: "After Effects Media", color: "#9999ff" },
+  aet: { label: "After Effects Media", color: "#9999ff" },
+  prproj: { label: "Premiere Pro Media", color: "#a78bfa" },
+  mogrt: { label: "Premiere Pro Media", color: "#a78bfa" },
+  prel: { label: "Premiere Pro Media", color: "#a78bfa" },
+  sesx: { label: "Audition Media", color: "#18c8f5" },
+  indd: { label: "InDesign Media", color: "#ff4a85" },
+  idml: { label: "InDesign Media", color: "#ff4a85" },
+  fla: { label: "Animate Media", color: "#ffb21c" },
+  dn: { label: "Dimension Media", color: "#6685ff" },
+  xd: { label: "Adobe XD Media", color: "#ff61f6" },
+  lrcat: { label: "Lightroom Media", color: "#35c8d2" },
+};
+
+function hoverMediaPresentation(
+  node: GpuNodeRect
+): { label: string; color: string; large: boolean } | null {
+  const name = node.name || node.path;
+  const lowerName = name.toLowerCase();
+  const extension = lowerName.split(".").at(-1) ?? "";
+  if (node.criticalPackage) {
+    return { label: "Critical Package", color: "#ff394f", large: false };
+  }
+  if (node.packageFile) {
+    return { label: "Package", color: "#9db6c8", large: false };
+  }
+  const brand = ADOBE_HOVER_LABELS[extension];
+  if (brand) {
+    return { ...brand, large: node.largeMediaGlow };
+  }
+  if (extension === "exe" && node.category === "Media" && /setup|installer/.test(lowerName)) {
+    return { label: "Setup Media", color: "#9db6c8", large: node.largeMediaGlow };
+  }
+  if (IMAGE_MEDIA_EXTENSIONS.has(extension)) {
+    return { label: "Image Media", color: "#50c878", large: node.largeMediaGlow };
+  }
+  if (["rar", "zip", "7z"].includes(extension)) {
+    return { label: "Archive", color: "#9db6c8", large: node.largeMediaGlow };
+  }
+  if (node.largeMediaGlow) {
+    return { label: "Large Media", color: "#ffb314", large: false };
+  }
+  return null;
+}
+
 class HudController {
   private readonly statusTextEl: HTMLElement;
   private readonly statusDotEl: HTMLElement;
@@ -331,9 +385,9 @@ class HudController {
   private readonly cancelCleanBtnEl: HTMLButtonElement;
   private readonly resetCameraBtnEl: HTMLButtonElement;
   private readonly recenterBtnEl: HTMLButtonElement;
-  private readonly view2dBtnEl: HTMLButtonElement;
-  private readonly view3dBtnEl: HTMLButtonElement;
+  private readonly viewToggleBtnEl: HTMLButtonElement;
   private readonly orbitHintEl: HTMLElement;
+  private currentViewMode: "2d" | "3d" = "2d";
   private readonly breadcrumbEl: HTMLElement;
   private readonly upFolderBtnEl: HTMLButtonElement;
   private readonly highlightJunkBtnEl: HTMLButtonElement;
@@ -365,6 +419,9 @@ class HudController {
   private readonly hoverCalloutEl: HTMLElement;
   private readonly hoverCalloutNameEl: HTMLElement;
   private readonly hoverCalloutCategoryEl: HTMLElement;
+  private readonly hoverCalloutLargeEl: HTMLElement;
+  private readonly hoverCalloutWin32El: HTMLElement;
+  private readonly hoverCalloutCautionEl: HTMLElement;
   private readonly hoverCalloutSizeEl: HTMLElement;
   private readonly searchInputEl: HTMLInputElement;
   private readonly searchResultsEl: HTMLElement;
@@ -446,8 +503,7 @@ class HudController {
     const cancelCleanBtnEl = document.getElementById("btn-cancel-clean");
     const resetCameraBtnEl = document.getElementById("btn-reset-camera");
     const recenterBtnEl = document.getElementById("btn-recenter");
-    const view2dBtnEl = document.getElementById("btn-view-2d");
-    const view3dBtnEl = document.getElementById("btn-view-3d");
+    const viewToggleBtnEl = document.getElementById("btn-view-toggle");
     const orbitHintEl = document.getElementById("orbit-hint");
     const breadcrumbEl = document.getElementById("folder-breadcrumbs");
     const upFolderBtnEl = document.getElementById("btn-up-folder");
@@ -478,6 +534,9 @@ class HudController {
     const hoverCalloutEl = document.getElementById("map-hover-callout");
     const hoverCalloutNameEl = document.getElementById("map-hover-name");
     const hoverCalloutCategoryEl = document.getElementById("map-hover-category");
+    const hoverCalloutLargeEl = document.getElementById("map-hover-large");
+    const hoverCalloutWin32El = document.getElementById("map-hover-win32");
+    const hoverCalloutCautionEl = document.getElementById("map-hover-caution");
     const hoverCalloutSizeEl = document.getElementById("map-hover-size");
     const searchInputEl = document.getElementById("index-search-input");
     const searchResultsEl = document.getElementById("index-search-results");
@@ -524,8 +583,7 @@ class HudController {
       !(cancelCleanBtnEl instanceof HTMLButtonElement) ||
       !(resetCameraBtnEl instanceof HTMLButtonElement) ||
       !(recenterBtnEl instanceof HTMLButtonElement) ||
-      !(view2dBtnEl instanceof HTMLButtonElement) ||
-      !(view3dBtnEl instanceof HTMLButtonElement) ||
+      !(viewToggleBtnEl instanceof HTMLButtonElement) ||
       !orbitHintEl ||
       !breadcrumbEl ||
       !(upFolderBtnEl instanceof HTMLButtonElement) ||
@@ -560,6 +618,9 @@ class HudController {
       !hoverCalloutEl ||
       !hoverCalloutNameEl ||
       !hoverCalloutCategoryEl ||
+      !hoverCalloutLargeEl ||
+      !hoverCalloutWin32El ||
+      !hoverCalloutCautionEl ||
       !hoverCalloutSizeEl ||
       !(searchInputEl instanceof HTMLInputElement) ||
       !searchResultsEl ||
@@ -604,8 +665,7 @@ class HudController {
     this.cancelCleanBtnEl = cancelCleanBtnEl;
     this.resetCameraBtnEl = resetCameraBtnEl;
     this.recenterBtnEl = recenterBtnEl;
-    this.view2dBtnEl = view2dBtnEl;
-    this.view3dBtnEl = view3dBtnEl;
+    this.viewToggleBtnEl = viewToggleBtnEl;
     this.orbitHintEl = orbitHintEl;
     this.breadcrumbEl = breadcrumbEl;
     this.upFolderBtnEl = upFolderBtnEl;
@@ -636,6 +696,9 @@ class HudController {
     this.hoverCalloutEl = hoverCalloutEl;
     this.hoverCalloutNameEl = hoverCalloutNameEl;
     this.hoverCalloutCategoryEl = hoverCalloutCategoryEl;
+    this.hoverCalloutLargeEl = hoverCalloutLargeEl;
+    this.hoverCalloutWin32El = hoverCalloutWin32El;
+    this.hoverCalloutCautionEl = hoverCalloutCautionEl;
     this.hoverCalloutSizeEl = hoverCalloutSizeEl;
     this.searchInputEl = searchInputEl;
     this.searchResultsEl = searchResultsEl;
@@ -864,8 +927,9 @@ class HudController {
     this.recenterBtnEl.addEventListener("click", () => {
       this.cameraRecenterHandler?.();
     });
-    this.view2dBtnEl.addEventListener("click", () => this.requestViewMode("2d"));
-    this.view3dBtnEl.addEventListener("click", () => this.requestViewMode("3d"));
+    this.viewToggleBtnEl.addEventListener("click", () => {
+      this.requestViewMode(this.currentViewMode === "2d" ? "3d" : "2d");
+    });
 
     this.upFolderBtnEl.addEventListener("click", () => {
       this.folderNavigationHandler?.(Math.max(0, this.currentPathDepth - 1));
@@ -954,7 +1018,18 @@ class HudController {
       `Indexed ${summary.total_files.toLocaleString("en-US")} files ` +
       `(${formatBytesHuman(summary.total_bytes)}) in ` +
       `${summary.elapsed_ms.toLocaleString("en-US")} ms`;
-    this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
+this.showToast(this.scanToastEl, SCAN_SUMMARY_TOAST_MS, "scan");
+    const mapLegend = document.querySelector<HTMLElement>(".map-legend");
+    if (mapLegend) {
+      mapLegend.style.opacity = "1";
+      mapLegend.style.filter = "blur(0)";
+      mapLegend.style.pointerEvents = "auto";
+      window.setTimeout(() => {
+        mapLegend.style.opacity = "0";
+        mapLegend.style.filter = "blur(8px)";
+        mapLegend.style.pointerEvents = "none";
+      }, 6000);
+    }
   }
 
   private showMapToast(title: string, text: string, allowRescan: boolean): void {
@@ -1094,16 +1169,37 @@ class HudController {
       return;
     }
 
-    const key = `${node.nodeIndex}:${node.name}:${node.sizeBytes}:${node.category}:${node.diffKind}:${node.deltaBytes}`;
+    const key = `${node.nodeIndex}:${node.name}:${node.sizeBytes}:${node.category}:${node.largeMediaGlow}:${node.criticalPackage}:${node.packageFile}:${node.win32Protected}:${node.diffKind}:${node.deltaBytes}`;
     if (this.hoverCalloutKey !== key) {
       this.hoverCalloutNameEl.textContent = node.name || node.path;
-      this.hoverCalloutCategoryEl.textContent = node.category;
-      if (node.win32Protected) {
-        this.hoverCalloutCategoryEl.textContent = `${node.category} · Win32`;
-      }
-      const categoryColor = categoryColorForName(node.category);
+      const mediaPresentation = node.win32Protected ? null : hoverMediaPresentation(node);
+      this.hoverCalloutWin32El.hidden = !node.win32Protected;
+      this.hoverCalloutWin32El.style.color = "#cbd0d5";
+      this.hoverCalloutWin32El.style.borderColor = "#6b7178";
+      this.hoverCalloutWin32El.style.backgroundColor = "#353a40";
+      this.hoverCalloutCautionEl.hidden = !node.criticalPackage;
+      this.hoverCalloutCategoryEl.textContent = mediaPresentation?.label ?? node.category;
+      const isLocked = node.win32Protected;
+      const categoryColor = isLocked ? "#565b62" : mediaPresentation?.color ?? categoryColorForName(node.category);
+      this.hoverCalloutLargeEl.hidden = isLocked || !mediaPresentation?.large;
+      this.hoverCalloutLargeEl.style.color = "#ffb314";
+      this.hoverCalloutLargeEl.style.borderColor = "#ffb31466";
+      this.hoverCalloutLargeEl.style.backgroundColor = "#ffb31422";
       this.hoverCalloutCategoryEl.style.color = categoryColor;
       this.hoverCalloutCategoryEl.style.borderColor = `${categoryColor}55`;
+      this.hoverCalloutCategoryEl.style.backgroundColor = mediaPresentation
+        ? `${categoryColor}22`
+        : isLocked ? "#353a40" : "";
+      this.hoverCalloutEl.style.borderColor = isLocked
+        ? "#555b62"
+        : mediaPresentation
+        ? `${categoryColor}66`
+        : "rgba(196, 226, 247, 0.22)";
+      this.hoverCalloutEl.style.boxShadow = isLocked
+        ? "0 10px 24px rgba(0, 0, 0, 0.46), 0 0 10px rgba(80, 86, 94, 0.18)"
+        : mediaPresentation
+        ? `0 10px 24px rgba(0, 0, 0, 0.46), 0 0 12px ${categoryColor}24, inset 0 1px 0 rgba(255, 255, 255, 0.06)`
+        : "";
       const diffText = diffLabel(node.diffKind, node.deltaBytes);
       this.hoverCalloutSizeEl.textContent = diffText
         ? `${formatBytesHuman(node.sizeBytes)} · ${diffText}`
@@ -1128,8 +1224,11 @@ class HudController {
 
   public updateViewMode(mode: "2d" | "3d"): void {
     const is3d = mode === "3d";
-    this.view2dBtnEl.setAttribute("aria-pressed", String(!is3d));
-    this.view3dBtnEl.setAttribute("aria-pressed", String(is3d));
+    this.currentViewMode = mode;
+    const nextLabel = is3d ? "Switch to 2D view" : "Switch to 3D view";
+    this.viewToggleBtnEl.setAttribute("aria-pressed", String(is3d));
+    this.viewToggleBtnEl.setAttribute("aria-label", nextLabel);
+    this.viewToggleBtnEl.title = nextLabel;
   }
 
   public setOrbitHint(active: boolean): void {
@@ -2523,6 +2622,50 @@ function bootstrap(): void {
     titlebarObserver.observe(titlebar);
     syncTitlebarHeight();
   }
+  const sideRail = document.querySelector<HTMLElement>(".side-rail");
+  if (sideRail) {
+    let hideRailTimer = 0;
+    let pointerInRevealZone = false;
+    const revealRail = (): void => {
+      window.clearTimeout(hideRailTimer);
+      sideRail.classList.remove("is-auto-hidden");
+    };
+    const scheduleRailHide = (): void => {
+      window.clearTimeout(hideRailTimer);
+      if (pointerInRevealZone || sideRail.matches(":hover")) {
+        return;
+      }
+      hideRailTimer = window.setTimeout(() => {
+        if (!pointerInRevealZone && !sideRail.matches(":hover")) {
+          sideRail.classList.add("is-auto-hidden");
+        }
+      }, 1000);
+    };
+    const isInRevealZone = (clientX: number, clientY: number): boolean => {
+      const rect = sideRail.getBoundingClientRect();
+      return clientX >= rect.left
+        && clientX <= rect.right
+        && clientY >= rect.top
+        && clientY <= rect.bottom;
+    };
+    sideRail.addEventListener("pointerenter", revealRail);
+    sideRail.addEventListener("pointerleave", scheduleRailHide);
+    window.addEventListener("pointermove", (event) => {
+      const inside = isInRevealZone(event.clientX, event.clientY);
+      if (inside) {
+        pointerInRevealZone = true;
+        revealRail();
+      } else if (pointerInRevealZone) {
+        pointerInRevealZone = false;
+        scheduleRailHide();
+      }
+    });
+    window.addEventListener("pointerleave", () => {
+      pointerInRevealZone = false;
+      scheduleRailHide();
+    });
+    scheduleRailHide();
+  }
   let telemetryPollBusy = false;
   let healthPollTick = 0;
   const telemetryPollId = window.setInterval(async () => {
@@ -2567,3 +2710,8 @@ function bootstrap(): void {
 }
 
 bootstrap();
+
+
+
+
+

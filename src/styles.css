@@ -145,7 +145,16 @@ body {
   transition:
     background-color 220ms ease,
     border-color 220ms ease,
-    box-shadow 220ms ease;
+    box-shadow 220ms ease,
+    opacity 300ms ease,
+    filter 300ms ease,
+    transform 300ms ease;
+}
+
+.side-rail.is-auto-hidden {
+  opacity: 0;
+  filter: blur(8px);
+  pointer-events: none;
 }
 
 .titlebar {
@@ -180,7 +189,10 @@ body {
   transition:
     background-color 220ms ease,
     border-color 220ms ease,
-    box-shadow 220ms ease;
+    box-shadow 220ms ease,
+    opacity 300ms ease,
+    filter 300ms ease,
+    transform 300ms ease;
 }
 
 .side-rail::-webkit-scrollbar {
@@ -397,6 +409,29 @@ body {
   stroke-width: 1.4;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+.view-toggle-button svg {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.55;
+}
+
+.view-toggle-button[aria-pressed="true"] {
+  border-color: rgba(56, 189, 248, 0.48);
+  background: linear-gradient(145deg, rgba(17, 92, 128, 0.58), rgba(20, 30, 43, 0.88));
+  color: #8ee6ff;
+  box-shadow: inset 0 0 12px rgba(34, 211, 238, 0.1), 0 0 10px rgba(34, 211, 238, 0.08);
+}
+
+.view-toggle-button:focus-visible {
+  outline: 1px solid #7dd3fc;
+  outline-offset: 2px;
+}
+
+.titlebar-right .orbit-hint {
+  padding: 4px 7px;
+  font-size: 9px;
 }
 
 .window-controls {
@@ -701,7 +736,9 @@ body {
   transition:
     background-color 220ms ease,
     border-color 220ms ease,
-    box-shadow 220ms ease;
+    box-shadow 220ms ease,
+    opacity 300ms ease,
+    filter 300ms ease;
 }
 
 .selected-node-card {
@@ -858,12 +895,12 @@ body {
   padding: 9px 11px;
   border: 1px solid rgba(145, 136, 220, 0.22);
   border-radius: 10px;
-  background: rgba(8, 6, 23, 0.9);
+  background: rgba(8, 6, 23, 0.72);
   box-shadow:
     0 14px 34px rgba(0, 0, 0, 0.5),
     inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
   opacity: 0;
   transform: translateY(8px) scale(0.985);
   transition:
@@ -962,7 +999,7 @@ body {
   position: fixed;
   z-index: 9;
   display: grid;
-  grid-template-columns: auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 4px 10px;
   max-width: min(300px, calc(100vw - 20px));
@@ -980,7 +1017,7 @@ body {
   display: none;
 }
 
-.map-hover-callout strong {
+.map-hover-callout > strong {
   grid-column: 1 / -1;
   overflow: hidden;
   color: #edf8ff;
@@ -1001,6 +1038,53 @@ body {
   border-radius: 999px;
   background: rgba(25, 117, 160, 0.16);
   color: #79d8f6;
+}
+
+.map-hover-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.map-hover-badges span {
+  padding: 2px 6px;
+  border: 1px solid rgba(86, 194, 255, 0.26);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.map-hover-badges #map-hover-large[hidden] {
+  display: none;
+}
+
+.map-hover-badges #map-hover-win32[hidden] {
+  display: none;
+}
+
+.map-hover-caution {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 1px;
+}
+
+.map-hover-caution[hidden] {
+  display: none;
+}
+
+.map-hover-caution strong {
+  flex: 0 0 auto;
+  color: #e8b64c;
+  font: 800 8px var(--font-mono);
+  letter-spacing: 0.08em;
+}
+
+.map-hover-caution span {
+  color: #9aa3ac;
+  font: 500 9px var(--font-sans);
+  white-space: nowrap;
 }
 
 .node-context-menu {
@@ -1825,9 +1909,9 @@ body {
 }
 
 .side-rail .filter-toggle[data-category="3"] {
-  --category-fill: rgba(245, 158, 11, 0.16);
-  --category-border: rgba(245, 158, 11, 0.55);
-  --category-text: rgba(242, 228, 210, 0.78);
+  --category-fill: rgba(255, 179, 20, 0.16);
+  --category-border: rgba(255, 179, 20, 0.55);
+  --category-text: rgba(247, 234, 202, 0.78);
 }
 
 /* Legend swatches: same muted treatment as the die blocks, one notch brighter.
@@ -1848,6 +1932,32 @@ body {
 }
 
 .legend-media {
-  color: #c69440;
-  background: #c69440;
+  color: #c9a044;
+  background: #c9a044;
+}
+
+
+
+
+
+#layout-status {
+  color: #c7ccd5;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.map-legend.is-temporarily-hidden {
+  opacity: 0;
+  filter: blur(8px);
+  pointer-events: none;
+}
+
+#app .map-legend {
+  transition:
+    background-color 220ms ease,
+    border-color 220ms ease,
+    box-shadow 220ms ease,
+    opacity 300ms ease,
+    filter 300ms ease;
 }

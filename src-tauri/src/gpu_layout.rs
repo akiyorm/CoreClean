@@ -17,6 +17,9 @@ pub const GPU_FLAG_MICRO_AGGREGATE: f32 = 16.0;
 const GPU_FLAG_CONTAINER: f32 = 64.0;
 const GPU_FLAG_WIN32_PROTECTED: f32 = 128.0;
 const GPU_FLAG_WIN32_LOCK_TARGET: f32 = 256.0;
+const GPU_FLAG_LARGE_FILE_GLOW: f32 = 512.0;
+const GPU_FLAG_CRITICAL_PACKAGE: f32 = 1024.0;
+const GPU_FLAG_PACKAGE: f32 = 2048.0;
 const ROOT_LAYOUT_DEPTH: f32 = 0.0;
 const GPU_HIERARCHY_DEPTH_STEP: f32 = 1.0;
 const DIE_CONTENT_LEFT: f32 = 0.08;
@@ -131,6 +134,9 @@ struct LayoutTask {
     category_id: f32,
     aggregate_bytes: u64,
     aggregate_is_junk: bool,
+    aggregate_has_large_file_glow: bool,
+    aggregate_is_critical_package: bool,
+    aggregate_is_package: bool,
 }
 
 /// Produces a deterministic slice-and-dice layout in normalized world coordinates.
@@ -226,6 +232,9 @@ pub fn build_gpu_layout_with_stats(
             category_id: root_category,
             aggregate_bytes: 0,
             aggregate_is_junk: false,
+            aggregate_has_large_file_glow: false,
+            aggregate_is_critical_package: false,
+            aggregate_is_package: false,
         },
         root_weight,
         index,
@@ -312,6 +321,26 @@ fn task_to_gpu_node(
     }
     if task.aggregate_bytes > 0 {
         flags += GPU_FLAG_MICRO_AGGREGATE;
+        if task.aggregate_has_large_file_glow {
+            flags += GPU_FLAG_LARGE_FILE_GLOW;
+        }
+        if task.aggregate_is_critical_package {
+            flags += GPU_FLAG_CRITICAL_PACKAGE;
+        }
+        if task.aggregate_is_package {
+            flags += GPU_FLAG_PACKAGE;
+        }
+    } else if !node.is_dir() {
+        let name = index.node_name(task.node_idx);
+        if is_large_media_glow(index, task.node_idx) {
+            flags += GPU_FLAG_LARGE_FILE_GLOW;
+        }
+        if is_critical_package(name, node.size) {
+            flags += GPU_FLAG_CRITICAL_PACKAGE;
+        }
+        if is_package_file(name, node.size) {
+            flags += GPU_FLAG_PACKAGE;
+        }
     }
     if has_container_children {
         flags += GPU_FLAG_CONTAINER;
@@ -320,7 +349,7 @@ fn task_to_gpu_node(
     if win32_protected {
         flags += GPU_FLAG_WIN32_PROTECTED;
     }
-    if is_win32_lock_target_node(index, task.node_idx) {
+    if task.aggregate_bytes == 0 && is_win32_lock_target_node(index, task.node_idx) {
         flags += GPU_FLAG_WIN32_LOCK_TARGET;
     }
     let visible_size = if task.aggregate_bytes > 0 {
@@ -399,6 +428,9 @@ fn build_flat_layout(
             category_id: category_id_for_node(index, node_idx),
             aggregate_bytes: 0,
             aggregate_is_junk: false,
+            aggregate_has_large_file_glow: false,
+            aggregate_is_critical_package: false,
+            aggregate_is_package: false,
         });
     }
     let remainder = subtree_bytes.saturating_sub(top_bytes);
@@ -413,6 +445,9 @@ fn build_flat_layout(
             category_id: category_id_for_node(index, active_root_id),
             aggregate_bytes: remainder,
             aggregate_is_junk: false,
+            aggregate_has_large_file_glow: false,
+            aggregate_is_critical_package: false,
+            aggregate_is_package: false,
         });
     }
 
@@ -579,9 +614,20 @@ fn shorten_path(path: &str, tail_chars: usize) -> String {
     shortened
 }
 
-/// Returns the category id (`0` System, `1` Applications, `2` User Data, `3` Media/Games).
+/// Returns the category id (`0` System, `1` Applications, `2` User Data, `3` Media).
 #[must_use]
 pub fn category_id_for_node(index: &VolumeIndex, node_idx: usize) -> f32 {
+    if let Some(node) = index.nodes.get(node_idx) {
+        if !node.is_dir()
+            && media_size_threshold_mb(index.node_name(node_idx))
+                .is_some_and(|threshold_mb| node.size > threshold_mb * 1_000_000)
+            && !is_win32_protected_node(index, node_idx)
+            && !is_under_windows_directory(index, node_idx)
+        {
+            return 3.0;
+        }
+    }
+
     let mut cursor = node_idx;
     let mut guard = 0usize;
     while cursor != NTFS_ROOT_FRN as usize && guard < 256 {
@@ -599,6 +645,96 @@ pub fn category_id_for_node(index: &VolumeIndex, node_idx: usize) -> f32 {
         guard += 1;
     }
     2.0
+}
+
+fn is_under_windows_directory(index: &VolumeIndex, node_idx: usize) -> bool {
+    let path = index.build_full_path(node_idx);
+    let windows_prefix = r"C:\Windows\";
+    path.get(..windows_prefix.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(windows_prefix))
+}
+
+fn media_size_threshold_mb(name: &str) -> Option<u64> {
+    let extension = name.rsplit_once('.')?.1;
+    let threshold = match extension.to_ascii_lowercase().as_str() {
+        "wav" | "aif" | "aiff" | "flac" | "alac" => 45,
+        "m4a" | "mp3" | "ogg" | "opus" | "wma" | "aac" => 20,
+        "avi" | "mts" | "m2ts" | "mov" => 1000,
+        "vob" | "mpg" | "mpeg" | "mkv" => 500,
+        "wmv" | "ts" | "asf" => 150,
+        "mp4" | "m4v" | "flv" => 30,
+        "webm" | "ogv" | "3gp" => 15,
+        "psb" => 500,
+        "psd" | "ai" => 40,
+        "bmp" | "tiff" | "tif" | "dib" | "exr" | "hdr" | "eps" | "cr2" | "nef" | "arw"
+        | "dng" | "tga" | "png" | "gif" => 10,
+        "jpg" | "jpeg" | "heic" => 7,
+        "svg" | "webp" | "heif" | "avif" => 5,
+        "lrcat" => 250,
+        "mogrt" | "dn" | "xd" => 100,
+        "prproj" | "aep" | "aepx" | "sesx" | "indd" | "fla" => 50,
+        "aet" | "idml" | "prel" => 25,
+        "pdf" | "pptx" | "doc" | "ppt" | "docx" | "xls" | "xlsx" | "xlxs" => 8,
+        "pak" | "paks" | "forge" | "pkg" => 700,
+        "cas" | "idx" => 900,
+        "iso" | "vhd" | "vhdx" | "vmdk" | "raw" => 1000,
+        "dmg" => 500,
+        "rar" | "zip" | "7z" => 150,
+        "exe"
+            if name.to_ascii_lowercase().contains("setup")
+                || name.to_ascii_lowercase().contains("installer") =>
+        {
+            1
+        }
+        _ => return None,
+    };
+    Some(threshold)
+}
+
+fn package_extension(name: &str) -> Option<&str> {
+    name.rsplit_once('.').map(|(_, extension)| extension)
+}
+
+fn is_critical_package(name: &str, size: u64) -> bool {
+    package_extension(name).is_some_and(|extension| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "forge" | "pkg" | "pak" | "paks" | "cas" | "idx" | "rpf"
+        ) && size > 900_000_000
+    })
+}
+
+fn is_package_file(name: &str, size: u64) -> bool {
+    is_critical_package(name, size)
+        || package_extension(name).is_some_and(|extension| {
+            matches!(extension.to_ascii_lowercase().as_str(), "forge" | "pkg" | "pak" | "paks")
+                && size > 700_000_000
+        })
+}
+
+fn is_large_media_glow(index: &VolumeIndex, node_idx: usize) -> bool {
+    let node = &index.nodes[node_idx];
+    let name = index.node_name(node_idx);
+    match large_file_glow_threshold_mb(name) {
+        Some(threshold_mb) => node.size > threshold_mb * 1_000_000,
+        None => node.size > 10_000_000_000 && category_id_for_node(index, node_idx) == 3.0,
+    }
+}
+
+fn large_file_glow_threshold_mb(name: &str) -> Option<u64> {
+    let extension = name.rsplit_once('.')?.1;
+    match extension.to_ascii_lowercase().as_str() {
+        "mp3" => Some(30),
+        "avi" | "mov" => Some(2000),
+        "mkv" | "rar" | "zip" | "7z" => Some(1200),
+        "wmv" => Some(1000),
+        "mp4" => Some(600),
+        "psd" | "ai" => Some(150),
+        "png" => Some(30),
+        "jpg" | "jpeg" | "heic" => Some(15),
+        "iso" => Some(3000),
+        _ => None,
+    }
 }
 
 fn visible_child_weight(children: &[u32], nodes: &[FileNode]) -> u64 {
@@ -636,7 +772,7 @@ fn append_child_tasks(
 
     let mut detailed_files = 0usize;
     let mut detailed_directories = 0usize;
-    let mut aggregate_bytes = [0u64; 2];
+    let mut aggregate_bytes = [0u64; 64];
     for &idx in children.iter().filter(|&&idx| nodes[idx as usize].size > 0) {
         let node = &nodes[idx as usize];
         if node.is_dir() {
@@ -647,7 +783,16 @@ fn append_child_tasks(
         if detailed_files < detail.max_children && fraction >= detail.min_fraction {
             detailed_files += 1;
         } else {
-            let group = usize::from(node.flags & NODE_FLAG_JUNK != 0);
+            let node_idx = idx as usize;
+            let name = index.node_name(node_idx);
+            let has_glow = is_large_media_glow(index, node_idx);
+            let is_critical = is_critical_package(name, node.size);
+            let is_package = is_package_file(name, node.size);
+            let group = category_id_for_node(index, node_idx) as usize * 16
+                + usize::from(node.flags & NODE_FLAG_JUNK != 0) * 8
+                + usize::from(has_glow) * 4
+                + usize::from(is_critical) * 2
+                + usize::from(is_package);
             aggregate_bytes[group] = aggregate_bytes[group].saturating_add(node.size);
         }
     }
@@ -670,11 +815,7 @@ fn append_child_tasks(
             detailed_files_left -= 1;
         }
         let node_idx = idx as usize;
-        let category_id = if parent.node_idx == NTFS_ROOT_FRN as usize {
-            category_id_for_root_name(index.node_name(node_idx))
-        } else {
-            parent.category_id
-        };
+        let category_id = category_id_for_node(index, node_idx);
         items.push(LayoutTask {
             node_idx,
             x: 0.0,
@@ -685,6 +826,9 @@ fn append_child_tasks(
             category_id,
             aggregate_bytes: 0,
             aggregate_is_junk: false,
+            aggregate_has_large_file_glow: false,
+            aggregate_is_critical_package: false,
+            aggregate_is_package: false,
         });
     }
     for (group, &bytes) in aggregate_bytes.iter().enumerate() {
@@ -698,9 +842,12 @@ fn append_child_tasks(
             w: 0.0,
             h: 0.0,
             depth: parent.depth + GPU_HIERARCHY_DEPTH_STEP,
-            category_id: parent.category_id,
+            category_id: (group / 16) as f32,
             aggregate_bytes: bytes,
-            aggregate_is_junk: group == 1,
+            aggregate_is_junk: group % 16 >= 8,
+            aggregate_has_large_file_glow: group % 8 >= 4,
+            aggregate_is_critical_package: group % 4 >= 2,
+            aggregate_is_package: group % 2 == 1,
         });
     }
     append_weighted_tasks(queue, items, nodes, parent_x, parent_y, parent_w, parent_h);
@@ -716,7 +863,7 @@ fn append_die_child_tasks(
     detail: DetailBudget,
 ) {
     let mut detailed_files = 0usize;
-    let mut aggregate_bytes = [0u64; 2];
+    let mut aggregate_bytes = [0u64; 64];
     for &node_idx in children
         .iter()
         .filter(|&&node_idx| nodes[node_idx as usize].size > 0)
@@ -729,7 +876,16 @@ fn append_die_child_tasks(
         if detailed_files < detail.max_children && fraction >= detail.min_fraction {
             detailed_files += 1;
         } else {
-            let group = usize::from(node.flags & NODE_FLAG_JUNK != 0);
+            let node_idx = node_idx as usize;
+            let name = index.node_name(node_idx);
+            let has_glow = is_large_media_glow(index, node_idx);
+            let is_critical = is_critical_package(name, node.size);
+            let is_package = is_package_file(name, node.size);
+            let group = category_id_for_node(index, node_idx) as usize * 16
+                + usize::from(node.flags & NODE_FLAG_JUNK != 0) * 8
+                + usize::from(has_glow) * 4
+                + usize::from(is_critical) * 2
+                + usize::from(is_package);
             aggregate_bytes[group] = aggregate_bytes[group].saturating_add(node.size);
         }
     }
@@ -751,11 +907,7 @@ fn append_die_child_tasks(
         if is_detailed_file {
             detailed_files_left -= 1;
         }
-        let category_id = if parent.node_idx == NTFS_ROOT_FRN as usize {
-            category_id_for_root_name(index.node_name(node_idx))
-        } else {
-            parent.category_id
-        };
+        let category_id = category_id_for_node(index, node_idx);
         items.push(LayoutTask {
             node_idx,
             x: 0.0,
@@ -766,6 +918,9 @@ fn append_die_child_tasks(
             category_id,
             aggregate_bytes: 0,
             aggregate_is_junk: false,
+            aggregate_has_large_file_glow: false,
+            aggregate_is_critical_package: false,
+            aggregate_is_package: false,
         });
     }
     for (group, &bytes) in aggregate_bytes.iter().enumerate() {
@@ -779,9 +934,12 @@ fn append_die_child_tasks(
             w: 0.0,
             h: 0.0,
             depth: 1.0,
-            category_id: parent.category_id,
+            category_id: (group / 16) as f32,
             aggregate_bytes: bytes,
-            aggregate_is_junk: group == 1,
+            aggregate_is_junk: group % 16 >= 8,
+            aggregate_has_large_file_glow: group % 8 >= 4,
+            aggregate_is_critical_package: group % 4 >= 2,
+            aggregate_is_package: group % 2 == 1,
         });
     }
     if items.is_empty() {
@@ -1067,17 +1225,16 @@ fn is_win32_protected_node(index: &VolumeIndex, node_idx: usize) -> bool {
     while let Some(node) = index.nodes.get(cursor) {
         let name = index.node_name(cursor);
         let parent_idx = node.parent_frn as usize;
-        if parent_idx == NTFS_ROOT_FRN as usize {
-            if ROOT_DIRS
+        if parent_idx == NTFS_ROOT_FRN as usize
+            && (ROOT_DIRS
                 .iter()
                 .any(|protected| name.eq_ignore_ascii_case(protected))
                 || (!node.is_dir()
                     && (name.len() >= 4
                         && (name[name.len() - 4..].eq_ignore_ascii_case(".sys")
-                            || name[name.len() - 4..].eq_ignore_ascii_case(".inf"))))
-            {
-                return true;
-            }
+                            || name[name.len() - 4..].eq_ignore_ascii_case(".inf")))))
+        {
+            return true;
         }
         if WINDOWS_DIRS
             .iter()

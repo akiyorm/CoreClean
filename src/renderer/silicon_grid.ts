@@ -118,7 +118,7 @@ void main() {
     trace(worldPos, vec2(0.955, 0.895), vec2(0.955, 0.865), traceWidth);
   float diePixelSpan = min(PACKAGE_MAX.x - PACKAGE_MIN.x, PACKAGE_MAX.y - PACKAGE_MIN.y) * packageScale;
   float traceLod = smoothstep(700.0, 1300.0, diePixelSpan);
-  float routePulse = 0.5 + 0.5 * sin(u_time * 2.0 + v_uv.x * 18.0 + v_uv.y * 10.0);
+  float routePulse = 0.5;
   color += vec3(0.10, 0.39, 0.50) * traceMask * (0.25 + 0.13 * routePulse) * traceLod;
   color += vec3(0.23, 0.54, 0.68) * fiducials * 0.48;
   float viaMask =
@@ -165,13 +165,11 @@ void main() {
     trace(worldPos, vec2(0.08, 0.64), vec2(0.92, 0.64), traceWidth * 0.75) +
     trace(worldPos, vec2(0.28, 0.16), vec2(0.28, 0.84), traceWidth * 0.7) +
     trace(worldPos, vec2(0.72, 0.16), vec2(0.72, 0.84), traceWidth * 0.7);
-  float busPosition = fract(worldPos.x * 1.7 + worldPos.y * 0.9 - u_time * 0.16);
+  float busPosition = fract(worldPos.x * 1.7 + worldPos.y * 0.9);
   float busSignal = exp(-abs(busPosition - 0.5) * 46.0);
   color += vec3(0.12, 0.55, 0.72) * busRoute * (0.12 + 0.48 * busSignal) * traceLod;
 
-  float pulseWave = 0.5 + 0.5 * sin((px.x + px.y) * 0.008 - u_time * 1.4);
-  color += vec3(0.110, 0.095, 0.190) * majorGrid * minorGrid
-    * (0.06 + 0.07 * pulseWave);
+  color += vec3(0.110, 0.095, 0.190) * majorGrid * minorGrid * 0.095;
 
   if (u_discharge_age >= 0.0 && u_discharge_age < 1.2) {
     float radius = 1.2 * (1.0 - u_discharge_age / 1.2);
@@ -217,6 +215,7 @@ void main() {
   float junk = mod(a_meta.z, 2.0);
   float discharge_progress = clamp(u_discharge_age / 0.6, 0.0, 1.0);
   float contraction = mix(1.0, 0.18, smoothstep(0.0, 1.0, discharge_progress) * junk);
+  float is_large_file_glow = mod(floor(a_meta.z / 512.0), 2.0);
   vec2 rect_size = a_rect.zw * contraction;
   float inset_world = min(
     u_inset_px / max(u_resolution.y * u_zoom, 1.0),
@@ -224,7 +223,8 @@ void main() {
   );
   rect_size = max(rect_size - vec2(2.0 * inset_world), vec2(0.000001));
   vec2 rect_origin = a_rect.xy + (a_rect.zw * contraction - rect_size) * 0.5;
-  float shadow_world = 4.0 / max(u_resolution.y * u_zoom, 1.0);
+  float shadow_padding_px = mix(4.0, 14.0, is_large_file_glow);
+  float shadow_world = shadow_padding_px / max(u_resolution.y * u_zoom, 1.0);
   vec2 shadow_size = rect_size + vec2(2.0 * shadow_world);
   vec2 world_pos = mix(rect_origin, rect_origin - vec2(shadow_world), u_shadow_pass)
     + a_box_vertex.xy * mix(rect_size, shadow_size, u_shadow_pass);
@@ -276,13 +276,30 @@ out vec4 out_color;
 
 void main() {
   if (u_shadow_pass > 0.5) {
-    float edge_distance = min(min(v_uv.x, 1.0 - v_uv.x), min(v_uv.y, 1.0 - v_uv.y));
-    float shadow_edge_px = edge_distance * min(v_px_size.x, v_px_size.y);
-    float shadow_alpha = smoothstep(0.0, 4.0, shadow_edge_px) * 0.19 * u_is_3d;
-    out_color = vec4(vec3(0.004, 0.009, 0.016), shadow_alpha);
+    float is_large_file_glow = mod(floor(v_meta.z / 512.0), 2.0);
+    float glow_padding_px = 10.0 * is_large_file_glow;
+    float shadow_padding_px = mix(4.0, 14.0, is_large_file_glow);
+    vec2 pass_px_size = v_px_size + vec2(2.0 * shadow_padding_px);
+    vec2 pass_edge_px = min(v_uv, vec2(1.0) - v_uv) * pass_px_size;
+    float shadow_edge_px = min(pass_edge_px.x, pass_edge_px.y);
+    float shadow_alpha = smoothstep(0.0, 4.0, shadow_edge_px)
+      * 0.19 * u_is_3d * (1.0 - is_large_file_glow);
+    float shine_sweep = 0.78 + 0.44 * (0.5 + 0.5 * sin(
+      (v_uv.x + v_uv.y * 0.42) * 10.0 - u_time * 1.8
+    ));
+    float glow_alpha = exp(-pow((glow_padding_px - shadow_edge_px) / 7.0, 2.0))
+      * 0.16 * is_large_file_glow * shine_sweep;
+    float pass_alpha = max(shadow_alpha, glow_alpha);
+    vec3 pass_color = mix(
+      vec3(0.004, 0.009, 0.016),
+      vec3(1.0, 0.72, 0.20),
+      glow_alpha / max(pass_alpha, 0.001)
+    );
+    out_color = vec4(pass_color, pass_alpha);
     return;
   }
 
+  float is_large_file_glow = mod(floor(v_meta.z / 512.0), 2.0);
   float is_container = step(0.5, mod(floor(v_meta.z / 64.0), 2.0));
   float is_top_face = v_top_face;
   if (u_container_roof_pass > 0.5) {
@@ -296,10 +313,14 @@ void main() {
   float size_px = max(v_px_size.x, v_px_size.y);
   float meso_lod = smoothstep(64.0, 112.0, size_px);
   float micro_lod = smoothstep(208.0, 272.0, size_px);
+  float is_aggregate = step(0.5, mod(floor(v_meta.z / 16.0), 2.0));
   float is_win32_protected = step(0.5, mod(floor(v_meta.z / 128.0), 2.0));
+  float is_win32_protected_surface = is_win32_protected;
+  float is_lock_target = step(0.5, mod(floor(v_meta.z / 256.0), 2.0)) * (1.0 - is_aggregate);
+  float is_critical_package = step(0.5, mod(floor(v_meta.z / 1024.0), 2.0));
 
   // Canonical category palette in src/types/ipc.ts (System #3b82f6, Applications
-  // #06b6d4, User Data #8855f7, Media #f59e0b). CATEGORY_GAIN is the single knob for
+  // #06b6d4, User Data #8855f7, Media #ffb314). CATEGORY_GAIN is the single knob for
   // die brightness: 1.0 matches the legacy build, lower dims the blocks.
   const float CATEGORY_GAIN = 0.78;
   // Pulls block saturation toward its own luminance; 1.0 keeps the raw palette.
@@ -310,12 +331,12 @@ void main() {
   } else if (v_meta.y < 1.5) {
     category_color = vec3(0.024, 0.714, 0.831);
   } else if (v_meta.y > 2.5) {
-    category_color = vec3(0.961, 0.620, 0.043);
+    category_color = vec3(1.0, 0.702, 0.078);
   }
   // Compensate for CATEGORY_GAIN so the protected base tint lands on exact #282828,
   // then keep the shared gain/saturation pipeline and downstream die lighting intact.
   vec3 win32_protected_tint = vec3(40.0 / 255.0) / CATEGORY_GAIN;
-  category_color = mix(category_color, win32_protected_tint, is_win32_protected);
+  category_color = mix(category_color, win32_protected_tint, is_win32_protected_surface);
   category_color *= CATEGORY_GAIN;
   float block_luma = dot(category_color, vec3(0.2126, 0.7152, 0.0722));
   category_color = mix(vec3(block_luma), category_color, CATEGORY_SATURATION);
@@ -326,8 +347,8 @@ void main() {
   vec3 side_color = category_color * (0.28 + 0.42 * diffuse);
   vec3 roof_color = category_color * (0.72 + 0.28 * diffuse);
   vec3 color = mix(side_color, roof_color, roof);
-  float edge_distance = min(min(v_uv.x, 1.0 - v_uv.x), min(v_uv.y, 1.0 - v_uv.y));
-  float edge_px = edge_distance * min(v_px_size.x, v_px_size.y);
+  vec2 cell_edge_px = min(v_uv, vec2(1.0) - v_uv) * v_px_size;
+  float edge_px = min(cell_edge_px.x, cell_edge_px.y);
   float border = 1.0 - smoothstep(0.35, 1.35, edge_px);
   vec2 frontEdgePx = v_uv * v_px_size;
   vec2 backEdgePx = (1.0 - v_uv) * v_px_size;
@@ -341,6 +362,12 @@ void main() {
   color = mix(color, micro_color, micro_lod * roof);
   color += vec3(0.11, 0.36, 0.49) * border * 0.42;
   color += vec3(0.52, 0.76, 0.92) * specularBevel * roof * 0.42;
+  float large_glow_rim = 1.0 - smoothstep(1.2, 4.4, edge_px);
+  float large_glow_shine = 0.72 + 0.28 * (0.5 + 0.5 * sin(
+    (v_uv.x + v_uv.y * 0.42) * 10.0 - u_time * 1.8
+  ));
+  color += vec3(1.0, 0.76, 0.34) * large_glow_rim * is_large_file_glow
+    * roof * large_glow_shine * 0.42;
   color -= vec3(0.025, 0.04, 0.055) * shadowBevel * (0.65 + 0.2 * u_is_3d);
   float container_roof = is_container * is_top_face;
   float container_border = border * container_roof;
@@ -364,9 +391,29 @@ void main() {
   color += vec3(0.10, 0.38, 0.50)
     * clamp(horizontalRoute + verticalRoute, 0.0, 1.0) * cacheLod * 0.2;
   color += vec3(0.19, 0.57, 0.69) * routeVia * cacheLod * 0.12;
-  float signal = 0.5 + 0.5 * sin(v_world_pos.x * 32.0 - u_time * 5.2 + v_world_pos.y * 11.0);
-  color += vec3(0.16, 0.68, 0.86) * (1.0 - roof) * smoothstep(0.78, 0.98, signal) * 0.30;
-  float is_aggregate = step(0.5, mod(floor(v_meta.z / 16.0), 2.0));
+  const vec2 LOCK_SCAN_NORMAL = vec2(0.72, 0.69);
+  vec2 lock_scan_px = (v_uv - vec2(0.5)) * v_px_size;
+  float lock_stripe_position = mod(
+    dot(lock_scan_px, LOCK_SCAN_NORMAL) - u_time * 36.0,
+    92.0
+  );
+  float lock_stripe_aa = max(fwidth(lock_stripe_position), 1.0);
+  float lock_yellow_stripe =
+    1.0 - smoothstep(46.0 - lock_stripe_aa, 46.0 + lock_stripe_aa, lock_stripe_position);
+  vec3 lock_stripe_color = mix(vec3(0.008), vec3(1.0, 0.96, 0.0), lock_yellow_stripe);
+  float critical_stripe_position = mod(
+    dot(lock_scan_px, LOCK_SCAN_NORMAL) - u_time * 36.0,
+    140.0
+  );
+  float critical_stripe_aa = max(fwidth(critical_stripe_position), 1.0);
+  float critical_white_stripe =
+    1.0 - smoothstep(24.0 - critical_stripe_aa, 24.0 + critical_stripe_aa, critical_stripe_position);
+  vec3 critical_shield_color = mix(
+    vec3(0.015),
+    vec3(1.0),
+    critical_white_stripe
+  );
+  color = mix(color, critical_shield_color, is_critical_package * roof * 0.24);
   vec2 array_cells = fract(v_uv * max(v_px_size / 10.0, vec2(1.0)));
   float array_edges = step(array_cells.x, 0.035) + step(array_cells.y, 0.035);
   color = mix(color, color * 0.68, clamp(array_edges, 0.0, 1.0) * is_aggregate * 0.24);
@@ -393,8 +440,8 @@ void main() {
   color = mix(color, vec3(luminance * 0.78), is_context_dimmed * 0.68);
   alpha = mix(alpha, 0.28, is_context_dimmed);
   float protected_luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
-  color = mix(color, vec3(protected_luminance), is_win32_protected);
-  float is_lock_target = step(0.5, mod(floor(v_meta.z / 256.0), 2.0));
+  color = mix(color, vec3(protected_luminance), is_win32_protected_surface);
+  color = mix(color, lock_stripe_color, is_lock_target * roof * 0.32);
   // Keep the decal legible on broad roofs and at steep camera angles without letting it
   // grow beyond a compact surface badge on small protected cells.
   float lock_pixel_size = clamp(min(v_px_size.x, v_px_size.y) * 0.14, 30.0, 72.0);
@@ -406,12 +453,7 @@ void main() {
   float shackle_distance = abs(length(lock_p - vec2(0.0, -0.015)) - 0.22) - 0.065;
   float shackle = (1.0 - smoothstep(-aa, aa, shackle_distance)) * step(lock_p.y, 0.035);
   float silhouette = max(body, shackle) * is_lock_target * v_top_face;
-  float keyhole_dot = 1.0 - smoothstep(0.045, 0.065, length(lock_p - vec2(0.0, 0.18)));
-  float keyhole_stem = (1.0 - smoothstep(0.045, 0.065, abs(lock_p.x)))
-    * (1.0 - smoothstep(0.36, 0.39, lock_p.y)) * step(0.22, lock_p.y);
-  float keyhole = max(keyhole_dot, keyhole_stem) * silhouette;
   color = mix(color, vec3(0.76, 0.80, 0.84), silhouette);
-  color = mix(color, vec3(0.20, 0.23, 0.27), keyhole);
   out_color = vec4(color, alpha);
 }
 `;
@@ -632,6 +674,9 @@ export interface GpuNodeRect {
   sizeBytes: number;
   path: string;
   category: string;
+  largeMediaGlow: boolean;
+  criticalPackage: boolean;
+  packageFile: boolean;
   junk: boolean;
   reclaimable: boolean;
       isAggregate: boolean;
@@ -953,6 +998,9 @@ export class SiliconGridRenderer {
         sizeBytes: nodeMetadata.sizeBytes,
         path: nodeMetadata.path,
         category: nodeMetadata.category,
+        largeMediaGlow: Math.floor(data[offset + 6] / 512) % 2 === 1,
+        criticalPackage: Math.floor(data[offset + 6] / 1024) % 2 === 1,
+        packageFile: Math.floor(data[offset + 6] / 2048) % 2 === 1,
         junk: nodeMetadata.junk,
         reclaimable: nodeMetadata.reclaimable,
         isAggregate: nodeMetadata.isAggregate,
@@ -1560,6 +1608,9 @@ export class SiliconGridRenderer {
         sizeBytes: metadata?.sizeBytes ?? 0,
         path: metadata?.path ?? "",
         category: metadata?.category ?? "User Data",
+        largeMediaGlow: Math.floor(data[offset + 6] / 512) % 2 === 1,
+        criticalPackage: Math.floor(data[offset + 6] / 1024) % 2 === 1,
+        packageFile: Math.floor(data[offset + 6] / 2048) % 2 === 1,
         junk: metadata?.junk ?? false,
         reclaimable: metadata?.reclaimable ?? false,
         isAggregate: metadata?.isAggregate ?? false,
@@ -2077,7 +2128,8 @@ export class SiliconGridRenderer {
       }
       this.nodesDirty = false;
     }
-    if (this.instanceCount > 0 && render3d) {
+    if (this.instanceCount > 0) {
+      gl.uniform1f(this.nodeShadowPassLoc, 1);
       gl.depthMask(false);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.instanceCount);
       gl.depthMask(true);
